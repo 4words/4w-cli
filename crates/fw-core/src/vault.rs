@@ -27,6 +27,10 @@ pub struct HistoryEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted: Option<bool>,
 }
 
@@ -77,19 +81,23 @@ pub fn save_entry(command: &str, output: &Value) {
     let delete_url = text(output, "delete_url").or_else(|| text(output, "deleteUrl"));
     let admin_key = text(output, "admin_key");
     let llm_key = text(output, "llm_key");
-    let url = text(output, "url");
-    if delete_url.is_none() && admin_key.is_none() && llm_key.is_none() && url.is_none() {
+    let url = text(output, "url").or_else(|| text(output, "room_url"));
+    let fourwords_url = text(output, "fourwords_url").or_else(|| text(output, "room_url"));
+    let combo = text(output, "combo").or_else(|| text(output, "room")).or_else(|| text(output, "words"));
+    if delete_url.is_none() && admin_key.is_none() && llm_key.is_none() && url.is_none() && fourwords_url.is_none() {
         return;
     }
     let entry = HistoryEntry {
         created_at: now_ms(),
         command: command.to_string(),
         url,
-        fourwords_url: text(output, "fourwords_url"),
-        combo: text(output, "combo"),
+        fourwords_url,
+        combo,
         delete_url,
         admin_key,
         llm_key,
+        room_id: text(output, "room_id"),
+        llm_prompt: text(output, "llm_prompt"),
         encrypted: (output.get("encrypted").and_then(Value::as_bool) == Some(true)).then_some(true),
     };
     let _ = add(entry);
@@ -119,6 +127,11 @@ pub fn llm_key_for(room: &str) -> Option<String> {
 /// Newest recorded `fwadm_` key for the room (the owner's moderation key), if any.
 pub fn admin_key_for(room: &str) -> Option<String> {
     load().into_iter().find(|e| e.admin_key.is_some() && e.matches_room(room)).and_then(|e| e.admin_key)
+}
+
+/// Newest recorded collaborator `llm_prompt` for the room, if any.
+pub fn llm_prompt_for(room: &str) -> Option<String> {
+    load().into_iter().find(|e| e.llm_prompt.is_some() && e.matches_room(room)).and_then(|e| e.llm_prompt)
 }
 
 /// Rooms the user created or opened in the last 24 h, newest first, de-duplicated.
@@ -153,5 +166,31 @@ mod tests {
     fn entry_serializes_like_the_typescript_cli() {
         let entry = HistoryEntry { created_at: 5, command: "text".into(), url: Some("u".into()), ..Default::default() };
         assert_eq!(serde_json::to_string(&entry).unwrap(), r#"{"created_at":5,"command":"text","url":"u"}"#);
+    }
+
+    #[test]
+    fn llm_prompt_for_reads_from_vault_file() {
+        let temp_id = format!("4w-vault-test-{}", now_ms());
+        let dir = std::env::temp_dir().join(temp_id);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("history.json");
+        let entry = HistoryEntry {
+            created_at: now_ms(),
+            command: "room create".into(),
+            fourwords_url: Some("https://h/lua-gato-sol-rio-123456789".into()),
+            room_id: Some("abc".into()),
+            llm_prompt: Some("Join room prompt".into()),
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec_pretty(&[entry]).unwrap();
+        crate::fsutil::write_private(&file, &bytes).unwrap();
+        let raw = std::fs::read_to_string(&file).unwrap();
+        let loaded: Vec<HistoryEntry> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].matches_room("lua-gato-sol-rio-123456789"));
+        assert_eq!(loaded[0].room_id.as_deref(), Some("abc"));
+        assert_eq!(loaded[0].llm_prompt.as_deref(), Some("Join room prompt"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

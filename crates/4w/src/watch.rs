@@ -10,7 +10,7 @@ use fw_room::{Auth, Conn, Event, Role, RoomClient, SyncOptions, TransportMode};
 use serde_json::{Value, json};
 use std::io::Write;
 
-pub const WATCH_USAGE: &str = "room watch ROOM [--nick NICK] [--llm-key KEY | --key-file FILE | --from-history] [--llm-name NAME] [--since N] [--transport auto|sse|poll] [--admin-key-file FILE] [--no-mouse] [--jsonl]";
+pub const WATCH_USAGE: &str = "room watch ROOM [--nick NICK] [--llm-key KEY | --key-file FILE | --from-history] [--llm-name NAME] [--tagid TAG] [--since N] [--poll-timeout S] [--mentions-only] [--transport auto|sse|poll] [--admin-key-file FILE] [--no-mouse] [--jsonl]";
 
 pub struct WatchOptions {
     pub admin_key: Option<String>,
@@ -33,6 +33,9 @@ fn message_json(m: &fw_room::Message) -> Value {
     if let Some(url) = &m.file_url {
         v["file_url"] = json!(url);
     }
+    if m.native_assistant {
+        v["nativeAssistant"] = json!(true);
+    }
     v
 }
 
@@ -43,6 +46,9 @@ pub fn event_json(event: &Event, room: &str) -> Option<Value> {
             let mut v = json!({ "kind": "ready", "room": room });
             if !info.nick.is_empty() {
                 v["nick"] = json!(info.nick);
+            }
+            if let Some(tag) = &info.tagid {
+                v["tagid"] = json!(tag);
             }
             if let Some(link) = &info.link {
                 v["link"] = json!(link);
@@ -58,6 +64,8 @@ pub fn event_json(event: &Event, room: &str) -> Option<Value> {
             "kind": "participants",
             "participants": list.iter().map(|p| {
                 let mut v = json!({ "nick": p.nick, "role": role(p.role) });
+                if let Some(t) = &p.tagid { v["tagid"] = json!(t); }
+                if p.native { v["native"] = json!(true); }
                 if let Some(m) = &p.model { v["model"] = json!(m); }
                 if let Some(s) = &p.status { v["status"] = json!(s); }
                 v
@@ -100,9 +108,12 @@ pub fn parse(rest: &[String]) -> Result<(WatchOptions, bool)> {
             string("nick"),
             string("llm-key"),
             string("llm-name"),
+            string("tagid"),
             string("key-file"),
             flag("from-history"),
             string("since"),
+            string("poll-timeout"),
+            flag("mentions-only"),
             string("transport"),
             string("admin-key-file"),
             flag("mouse"),
@@ -113,18 +124,26 @@ pub fn parse(rest: &[String]) -> Result<(WatchOptions, bool)> {
     exact(&p.positionals, 1, WATCH_USAGE)?;
     let room = p.positionals[0].clone();
     let since = parse_non_negative_int(p.get("since"), "--since")?.unwrap_or(0);
+    let poll_timeout_secs = parse_non_negative_int(p.get("poll-timeout"), "--poll-timeout")?.unwrap_or(25);
+    if !(1..=55).contains(&poll_timeout_secs) {
+        return Err(Error::usage(trs(
+            "--poll-timeout must be between 1 and 55 seconds.",
+            "--poll-timeout deve estar entre 1 e 55 segundos.",
+            "--poll-timeout debe estar entre 1 y 55 segundos.",
+        )));
+    }
     let transport = parse_transport(p.get("transport"))?;
     let resolved = LlmFlags::from(&p).resolve(Some(&room))?;
     let pick =
         |name: &str| resolved.iter().find(|(k, _)| *k == name).and_then(|(_, v)| v.as_ref()).and_then(Value::as_str).map(str::to_string);
-    let auth = Auth { llm_key: pick("llm_key"), llm_name: pick("llm_name") };
+    let auth = Auth { llm_key: pick("llm_key"), llm_name: pick("llm_name"), tagid: pick("tagid") };
     let admin_key = match p.get("admin-key-file") {
         Some(path) => Some(fw_core::secrets::read_secret_file(path, "--admin-key-file")?.to_string()),
         None => std::env::var("FOURWORDS_ADMIN_KEY").ok().filter(|k| !k.trim().is_empty()),
     };
     let mcp = Mcp::new(None)?;
     let client = RoomClient::new(mcp, room.clone(), auth).with_fixed_nick(p.get("nick").map(str::to_string));
-    let sync = SyncOptions { since, mode: transport, ..Default::default() };
+    let sync = SyncOptions { since, mode: transport, poll_timeout_secs, mentions_only: p.flag("mentions-only") };
     Ok((WatchOptions { admin_key, room, client, sync, mouse: !p.flag("no-mouse") }, p.flag("jsonl")))
 }
 
@@ -142,6 +161,7 @@ pub async fn run(rest: &[String]) -> Result<()> {
             sync: opts.sync,
             mouse: opts.mouse,
             owner_admin_key: opts.admin_key.clone(),
+            llm_prompt: fw_core::vault::llm_prompt_for(&opts.room),
             vault_link: None,
         })
         .await;
@@ -210,7 +230,7 @@ pub async fn create_and_open(rest: &[String]) -> Result<Option<crate::commands::
     }
     let mut args = vec!["room".to_string(), "create".to_string()];
     args.extend(rest.iter().filter(|a| *a != "--no-open").cloned());
-    if !rest.iter().any(|a| a == "--llm-name" || a.starts_with("--llm-name=")) {
+    if !rest.iter().any(|a| a == "--llm-name" || a.starts_with("--llm-name=") || a == "--tagid" || a.starts_with("--tagid=")) {
         // The owner joins as a person in the workspace; avoid the server adding a ghost agent for the creator.
         args.push("--no-join".to_string());
     }
@@ -226,6 +246,7 @@ pub async fn create_and_open(rest: &[String]) -> Result<Option<crate::commands::
         .ok_or_else(|| Error::protocol("chat_create returned no room link"))?
         .to_string();
     let admin = created.get("admin_key").and_then(Value::as_str).map(str::to_string);
+    let llm_prompt = created.get("llm_prompt").and_then(Value::as_str).map(str::to_string);
     let mcp = Mcp::new(None)?;
     mcp.ensure_ready(false).await?;
     let client = RoomClient::new(mcp, link.clone(), Auth::default());
@@ -234,6 +255,7 @@ pub async fn create_and_open(rest: &[String]) -> Result<Option<crate::commands::
         sync: SyncOptions::default(),
         mouse: true,
         owner_admin_key: admin,
+        llm_prompt,
         vault_link: Some(link.clone()),
     })
     .await?;

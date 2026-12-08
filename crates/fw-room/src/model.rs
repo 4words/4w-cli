@@ -30,6 +30,8 @@ pub struct Message {
     pub text: String,
     pub file_url: Option<String>,
     pub filename: Option<String>,
+    pub native_assistant: bool,
+    pub mentions: Vec<String>,
 }
 
 fn u64_of(value: &Value) -> Option<u64> {
@@ -56,6 +58,12 @@ impl Message {
             text: msg_safe(text),
             file_url: str_of(v, &["file_url", "fileUrl"]).map(clean_line),
             filename: str_of(v, &["filename", "file_name"]).map(clean_line),
+            native_assistant: v.get("native_assistant").or_else(|| v.get("nativeAssistant")).and_then(Value::as_bool).unwrap_or(false),
+            mentions: v
+                .get("mentions")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(clean_line).collect())
+                .unwrap_or_default(),
         })
     }
 
@@ -68,6 +76,8 @@ impl Message {
 pub struct Participant {
     pub nick: String,
     pub role: Role,
+    pub tagid: Option<String>,
+    pub native: bool,
     pub via: Vec<String>,
     pub model: Option<String>,
     pub status: Option<String>,
@@ -81,6 +91,8 @@ impl Participant {
         Some(Participant {
             nick: clean_line(nick),
             role: Role::parse(str_of(v, &["role"])),
+            tagid: str_of(v, &["tagid", "tag_id"]).filter(|t| !t.is_empty()).map(clean_line),
+            native: v.get("native").and_then(Value::as_bool).unwrap_or(false),
             via: v
                 .get("via")
                 .and_then(Value::as_array)
@@ -171,7 +183,9 @@ impl Doc {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RoomInfo {
     pub room: String,
+    pub room_id: Option<String>,
     pub nick: String,
+    pub tagid: Option<String>,
     pub role: Option<String>,
     pub link: Option<String>,
     pub stream_url: Option<String>,
@@ -183,7 +197,9 @@ impl RoomInfo {
     pub fn from_join(room: &str, v: &Value) -> RoomInfo {
         RoomInfo {
             room: room.to_string(),
+            room_id: str_of(v, &["room_id", "roomId"]).map(clean_line),
             nick: clean_line(str_of(v, &["nick"]).unwrap_or("")),
+            tagid: str_of(v, &["tagid", "tag_id"]).filter(|t| !t.is_empty()).map(clean_line),
             role: str_of(v, &["role"]).map(clean_line),
             link: str_of(v, &["fourwords_url"]).or_else(|| str_of(v, &["combo"])).map(clean_line),
             stream_url: str_of(v, &["stream_url", "streamUrl"]).map(str::to_string),
@@ -200,15 +216,19 @@ mod tests {
 
     #[test]
     fn ingest_sanitizes_and_tolerates_naming_variants() {
-        let m = Message::from_value(&json!({"seq": 3, "nick": "a\u{1b}b", "ts": 5, "role": "llm", "text": "x\u{1b}[31m\ty"})).unwrap();
+        let m = Message::from_value(&json!({"seq": 3, "nick": "a\u{1b}b", "ts": 5, "role": "llm", "native_assistant": true, "mentions": ["api\u{1b}"], "text": "x\u{1b}[31m\ty"})).unwrap();
         assert_eq!(m.nick, "a\u{fffd}b");
         assert_eq!(m.text, "x\u{fffd}[31m    y");
         assert_eq!(m.role, Role::Llm);
+        assert!(m.native_assistant);
+        assert_eq!(m.mentions, vec!["api\u{fffd}"]);
         let p = Participant::from_value(
-            &json!({"nick": "bia", "role": "llm", "via": ["sse"], "statusDetail": "sending_reply", "statusSince": 9}),
+            &json!({"nick": "bia", "role": "llm", "tagid": "api\u{1b}", "native": true, "via": ["sse"], "statusDetail": "sending_reply", "statusSince": 9}),
         )
         .unwrap();
         assert_eq!(p.status_detail.as_deref(), Some("sending_reply"));
+        assert_eq!(p.tagid.as_deref(), Some("api\u{fffd}"));
+        assert!(p.native);
         let d = Doc::from_value(&json!({"content": "a\tb", "updatedAt": 7, "version": 2, "editor": "none"}));
         assert_eq!((d.updated_at, d.version, d.editor), (7, 2, None));
         let d2 = Doc::from_value(

@@ -35,11 +35,13 @@ async fn mcp(State(m): State<Mock>, Json(body): Json<Value>) -> impl IntoRespons
         "tools/call" => {
             let name = body["params"]["name"].as_str().unwrap_or("").to_string();
             let args = body["params"]["arguments"].clone();
-            m.calls.lock().unwrap().push((name.clone(), args));
+            m.calls.lock().unwrap().push((name.clone(), args.clone()));
             let origin = m.origin.lock().unwrap().clone();
             let sc = match name.as_str() {
                 "chat_join" => json!({
-                    "nick": "eu-1", "last_seq": 1, "fourwords_url": "https://4words.example/a-b-c-d-123456789",
+                    "nick": if args.get("tagid").and_then(Value::as_str).is_some() { "(api) eu-1" } else { "eu-1" },
+                    "tagid": args.get("tagid").cloned().unwrap_or(Value::Null),
+                    "last_seq": 1, "fourwords_url": "https://4words.example/a-b-c-d-123456789",
                     "stream_url": format!("{origin}/chat/h/events"),
                     "participants": [{"nick": "eu-1", "role": "human", "via": ["http"]}],
                     "markdown": {"content": "# Doc", "updatedAt": 0, "version": 0, "history": []},
@@ -200,4 +202,35 @@ async fn poll_mode_ends_after_persistent_client_errors() {
     let mut feed = Feed::new(start(c, SyncOptions { mode: TransportMode::Poll, ..Default::default() }));
     let ended = feed.next(15, |e| matches!(e, Event::Conn(Conn::Ended(_)))).await;
     assert!(matches!(ended, Event::Conn(Conn::Ended(reason)) if reason.contains("404")));
+}
+
+#[tokio::test]
+async fn tagid_and_native_butler_fields_flow_through_sync_engine() {
+    let waits = vec![json!({
+        "messages": [{"seq": 2, "nick": "butler", "ts": 3, "role": "llm", "native_assistant": true, "text": "@api ready"}],
+        "participants": [
+            {"nick": "(api) eu-1", "role": "llm", "tagid": "api", "via": ["http"]},
+            {"nick": "butler", "role": "llm", "native": true, "via": ["http"]}
+        ],
+        "last_seq": 2
+    })];
+    let (mock, origin) = serve(200, waits).await;
+    let mcp = Mcp::with_endpoint(format!("{origin}/mcp").parse().unwrap(), None).unwrap();
+    let c = RoomClient::new(
+        mcp,
+        "a-b-c-d-123456789",
+        Auth { llm_key: Some("fwllm_0000".into()), llm_name: Some("gemini".into()), tagid: Some("api".into()) },
+    );
+    init(&c).await;
+    let mut feed = Feed::new(start(c, SyncOptions::default()));
+    let ev = feed.next(5, |e| matches!(e, Event::Messages { messages, .. } if messages.iter().any(|m| m.seq == 2))).await;
+    let Event::Messages { messages, .. } = ev else { unreachable!() };
+    assert!(messages[0].native_assistant);
+    let presence = feed.next(5, |e| matches!(e, Event::Presence(p) if p.iter().any(|x| x.native))).await;
+    let Event::Presence(list) = presence else { unreachable!() };
+    assert_eq!(list.iter().find(|p| p.tagid.as_deref() == Some("api")).map(|p| p.nick.as_str()), Some("(api) eu-1"));
+    let calls = mock.calls.lock().unwrap();
+    assert!(calls.iter().any(|(n, a)| n == "chat_join" && a.get("tagid").and_then(Value::as_str) == Some("api")));
+    assert!(calls.iter().any(|(n, a)| n == "chat_wait_events" && a.get("tagid").and_then(Value::as_str) == Some("api")));
+    feed.session.stop();
 }

@@ -35,11 +35,12 @@ pub struct SyncOptions {
     pub since: u64,
     pub mode: TransportMode,
     pub poll_timeout_secs: u64,
+    pub mentions_only: bool,
 }
 
 impl Default for SyncOptions {
     fn default() -> Self {
-        Self { since: 0, mode: TransportMode::Auto, poll_timeout_secs: 25 }
+        Self { since: 0, mode: TransportMode::Auto, poll_timeout_secs: 25, mentions_only: false }
     }
 }
 
@@ -229,8 +230,11 @@ impl Run {
             }
         };
         backoff.reset();
-        let info = RoomInfo::from_join(self.client.room(), &joined);
+        let mut info = RoomInfo::from_join(self.client.room(), &joined);
         self.client.set_nick(&info.nick);
+        if let Some(nick) = self.client.nick() {
+            info.nick = nick;
+        }
         self.stream_url = info.stream_url.clone();
         if let Some(expires) = info.expires_at {
             self.emit(Event::Expires(expires));
@@ -424,7 +428,7 @@ impl Run {
             if self.cancel.is_cancelled() {
                 return PollEnd::Cancelled;
             }
-            let wait = self.client.wait(self.cursor, self.doc_ts, opts.poll_timeout_secs);
+            let wait = self.client.wait_with_options(self.cursor, self.doc_ts, opts.poll_timeout_secs, opts.mentions_only);
             let result = tokio::select! {
                 _ = self.cancel.cancelled() => return PollEnd::Cancelled,
                 msg = recv_ctl(ctl) => {

@@ -1,7 +1,7 @@
 //! Process entry: global flags, help/version, routing to script commands or TUIs.
 
 use crate::commands::{Ctx, Output, execute};
-use crate::util::extract_global_notify;
+use crate::util::{extract_global_notify, extract_global_pro_key, resolve_pro_key};
 use fw_core::lang::{self, Lang};
 use fw_core::sanitize::raw_safe;
 use fw_core::{Error, Result, config, help};
@@ -58,9 +58,13 @@ pub async fn run(raw_args: Vec<String>) -> Result<()> {
 
 async fn run_inner(raw_args: Vec<String>) -> Result<()> {
     let langed = extract_global_lang(&raw_args)?;
-    let (args, notify) = extract_global_notify(&langed)?;
+    let (after_notify, notify) = extract_global_notify(&langed)?;
+    let (args, flag_pro) = extract_global_pro_key(&after_notify)?;
     if let Some(key) = notify {
         fw_core::mcp::set_default_notify(key);
+    }
+    if let Some(pro) = resolve_pro_key(flag_pro)? {
+        fw_core::mcp::set_default_pro_key(pro);
     }
     if let Some(topic) = help::help_topic(&args) {
         println!("{}", help::help(Some(&topic), lang::resolve())?);
@@ -152,15 +156,17 @@ async fn launch_hub() -> Result<()> {
     loop {
         match run_hub(exec.clone()).await? {
             HubOutcome::Quit => return Ok(()),
-            HubOutcome::OpenRoom { room, admin_key } => {
-                let mcp = fw_core::mcp::Mcp::new(None)?;
+            HubOutcome::OpenRoom { room, admin_key, nick, llm_key, llm_name, tagid } => {
+                let mcp = fw_core::mcp::Mcp::new_with_keys(None, None)?;
                 mcp.ensure_ready(false).await?;
-                let client = RoomClient::new(mcp, room.clone(), Auth::default());
+                let client = RoomClient::new(mcp, room.clone(), Auth { llm_key, llm_name, tagid }).with_fixed_nick(nick);
+                let llm_prompt = fw_core::vault::llm_prompt_for(&room);
                 fw_tui::run_room(fw_tui::RoomLaunch {
                     client,
                     sync: SyncOptions::default(),
                     mouse: true,
                     owner_admin_key: admin_key,
+                    llm_prompt,
                     vault_link: Some(room),
                 })
                 .await?;

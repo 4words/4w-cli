@@ -159,8 +159,15 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
 fn participant_badge(app: &App, p: &Participant) -> Vec<Span<'static>> {
     let th = &app.theme;
     let mut spans = Vec::new();
-    if p.role == Role::Llm {
+    if p.native {
+        spans.push(Span::styled(format!(" [{}]", app.s.butler), th.accent));
+    } else if p.role == Role::Llm {
         spans.push(Span::styled(format!(" [{}]", app.s.agent), th.brand));
+    }
+    if let Some(tag) = &p.tagid
+        && !p.nick.contains(&format!("({tag})"))
+    {
+        spans.push(Span::styled(format!(" ({tag})"), th.dim));
     }
     if p.status.as_deref() == Some("working") {
         spans.push(Span::styled(format!(" {}", app.s.working), th.warn));
@@ -215,16 +222,22 @@ fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
 
 // ---- chat ------------------------------------------------------------------------------------
 
-fn build_chat(app: &App, w: usize) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
+fn build_chat(app: &App, w: usize) -> (Vec<Line<'static>>, Vec<(usize, usize)>, Vec<usize>) {
     let th = &app.theme;
     let sym = th.sym();
     let compact = w < 40;
     let indent = if compact { 2 } else { 8 };
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut spans_out = Vec::with_capacity(app.state.messages.len());
+    let mut indices_out = Vec::with_capacity(app.state.messages.len());
     let mut prev: Option<(&str, u64, i32)> = None;
     let mut rule_before = false;
-    for m in app.state.messages.iter() {
+    for (msg_idx, m) in app.state.messages.iter().enumerate() {
+        let mine = app.my_message(m);
+        let mention = !mine && fw_room::mentions_with_tag(&m.text, &app.state.my_nick, app.state.my_tagid.as_deref(), app.state.my_role());
+        if app.mentions_only && !mention {
+            continue;
+        }
         if app.first_unread_seq == Some(m.seq) {
             let label = format!(" {} ", app.s.unread_rule);
             let side = w.saturating_sub(width(&label)) / 2;
@@ -247,8 +260,6 @@ fn build_chat(app: &App, w: usize) -> (Vec<Line<'static>>, Vec<(usize, usize)>) 
         let group_start =
             new_day || rule_before || prev.map(|(n, t, _)| n != m.nick || m.ts.saturating_sub(t) > 5 * 60 * 1000).unwrap_or(true);
         rule_before = false;
-        let mine = app.my_message(m);
-        let mention = !mine && fw_room::mentions(&m.text, &app.state.my_nick, Role::Human);
         let bar = if mention { Span::styled(sym.bar, th.mention) } else { Span::raw(" ") };
         let start = lines.len();
         if group_start {
@@ -262,7 +273,9 @@ fn build_chat(app: &App, w: usize) -> (Vec<Line<'static>>, Vec<(usize, usize)>) 
                 head.push(Span::raw(" "));
             }
             head.push(Span::styled(clip(&name, w.saturating_sub(indent + 6), sym.ellipsis), nick_style));
-            if m.role == Role::Llm {
+            if m.native_assistant {
+                head.push(Span::styled(format!(" [{}]", app.s.butler), th.accent));
+            } else if m.role == Role::Llm {
                 head.push(Span::styled(format!(" [{}]", app.s.agent), th.brand));
             }
             lines.push(Line::from(head));
@@ -282,16 +295,18 @@ fn build_chat(app: &App, w: usize) -> (Vec<Line<'static>>, Vec<(usize, usize)>) 
             ]));
         }
         spans_out.push((start, lines.len() - start));
+        indices_out.push(msg_idx);
         prev = Some((m.nick.as_str(), m.ts, day));
     }
-    (lines, spans_out)
+    (lines, spans_out, indices_out)
 }
 
-fn chat_key(app: &App, w: usize) -> (usize, usize, bool, fw_core::Lang, usize, Option<u64>) {
+fn chat_key(app: &App, w: usize) -> (usize, usize, bool, bool, fw_core::Lang, usize, Option<u64>) {
     (
         w,
         app.state.messages.len(),
         app.reveal,
+        app.mentions_only,
         app.lang,
         app.theme.name as usize + if app.theme.unicode { 10 } else { 0 },
         app.first_unread_seq,
@@ -301,21 +316,23 @@ fn chat_key(app: &App, w: usize) -> (usize, usize, bool, fw_core::Lang, usize, O
 fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     app.rects.chat = area;
     let focused = matches!(app.focus, Pane::Chat | Pane::Input) && matches!(app.tab, Tab::Chat);
-    let block = pane_block(app, title_line(app, app.s.chat.to_string(), focused), focused);
+    let title = if app.mentions_only { format!("{} [{}]", app.s.chat, app.s.mentions_badge) } else { app.s.chat.to_string() };
+    let block = pane_block(app, title_line(app, title, focused), focused);
     let inner = block.inner(area);
     f.render_widget(block, area);
     let w = (inner.width as usize).saturating_sub(1).max(8);
     app.chat_width = w;
     let key = chat_key(app, w);
     if app.chat_cache.as_ref().map(|c| c.key != key).unwrap_or(true) {
-        let (lines, spans) = build_chat(app, w);
-        app.chat_cache = Some(ChatCache { key, lines, spans });
+        let (lines, spans, indices) = build_chat(app, w);
+        app.chat_cache = Some(ChatCache { key, lines, spans, indices });
     }
     let h = inner.height as usize;
     let mut lines: Vec<Line<'static>> = app.chat_cache.as_ref().map(|c| c.lines.clone()).unwrap_or_default();
     // highlight the selected message
     if let (Some(sel), Some(cache)) = (app.chat_sel, app.chat_cache.as_ref())
-        && let Some(&(start, len)) = cache.spans.get(sel)
+        && let Some(pos) = cache.indices.iter().position(|&idx| idx == sel)
+        && let Some(&(start, len)) = cache.spans.get(pos)
     {
         for line in lines.iter_mut().skip(start).take(len) {
             for span in &mut line.spans {
@@ -352,6 +369,8 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     let mut visible: Vec<Line<'static>> = lines[start..end].to_vec();
     if app.state.messages.is_empty() && app.pending.is_empty() {
         visible = vec![Line::styled(app.s.no_messages, th.dim)];
+    } else if app.mentions_only && total == 0 && app.pending.is_empty() {
+        visible = vec![Line::styled(app.s.mentions_empty, th.dim)];
     }
     let pad = h.saturating_sub(visible.len());
     let text_area = Rect { x: inner.x, y: inner.y + pad as u16, width: inner.width.saturating_sub(1), height: inner.height - pad as u16 };
@@ -620,6 +639,18 @@ fn input_line(input: &LineInput, th: &crate::theme::Theme, focused: bool) -> Lin
     Line::from(vec![Span::styled("› ", th.accent), Span::raw(before), Span::styled(at, cursor_style), Span::raw(after)])
 }
 
+fn masked_input_line(input: &LineInput, th: &crate::theme::Theme, focused: bool, reveal: bool) -> Line<'static> {
+    if reveal || input.text.is_empty() {
+        return input_line(input, th, focused);
+    }
+    let count = input.text.chars().count();
+    let before = "•".repeat(input.cursor.min(count));
+    let at = if input.cursor < count { "•" } else { " " };
+    let after = "•".repeat(count.saturating_sub(input.cursor + 1));
+    let cursor_style = if focused { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default() };
+    Line::from(vec![Span::styled("› ", th.accent), Span::raw(before), Span::styled(at, cursor_style), Span::raw(after)])
+}
+
 fn modal_block<'a>(app: &App, title: &str) -> Block<'a> {
     pane_block(app, title_line(app, title.to_string(), true), true)
 }
@@ -675,7 +706,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal, area: Rect) {
             f.render_widget(Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()), rows[2]);
         }
         Modal::Share { selected } => {
-            let rect = centered(area, 76, 12);
+            let rect = centered(area, 76, 15);
             f.render_widget(Clear, rect);
             let block = modal_block(app, s.share_title);
             let inner = block.inner(rect);
@@ -685,13 +716,21 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                 Some(_) => "••••••••••••••••".replace('•', if th.unicode { "•" } else { "*" }),
                 None => s.share_missing.to_string(),
             };
-            let rows = [(s.share_link, Some(app.link())), (s.share_llm, app.llm_key.clone()), (s.share_admin, app.owner_admin_key.clone())];
+            let rows = [
+                (s.share_link, Some(app.link())),
+                (s.share_llm, app.llm_key.clone()),
+                (s.share_prompt, app.shareable_prompt()),
+                (s.share_admin, app.owner_admin_key.clone()),
+            ];
             let mut lines: Vec<Line> = Vec::new();
             for (i, (label, value)) in rows.iter().enumerate() {
                 let shown = if i == 0 { value.clone().unwrap_or_default() } else { secret(value) };
                 let style = if i == *selected { th.selected } else { th.text };
                 lines.push(Line::styled(format!(" {label}"), th.dim));
-                lines.push(Line::styled(format!(" {}", clip(&shown, (inner.width as usize).saturating_sub(2), "…")), style));
+                lines.push(Line::styled(
+                    format!(" {}", clip(&clean_line_preview(&shown), (inner.width as usize).saturating_sub(2), "…")),
+                    style,
+                ));
                 lines.push(Line::default());
             }
             lines.push(Line::styled(s.share_hint, th.dim));
@@ -742,16 +781,20 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal, area: Rect) {
             lines.push(Line::styled(format!(" {}", s.confirm_hint), th.accent));
             f.render_widget(Paragraph::new(lines), inner);
         }
-        Modal::FilePrompt { input, burn, error, completions, comp_idx } => {
+        Modal::FilePrompt { input, burn, encrypt, word_lang, error, completions, comp_idx } => {
             let extra = completions.len().min(6) as u16;
-            let rect = centered(area, 72, 9 + extra);
+            let rect = centered(area, 78, 11 + extra);
             f.render_widget(Clear, rect);
             let block = modal_block(app, s.file_title);
             let inner = block.inner(rect);
             f.render_widget(block, rect);
             let mut lines = vec![Line::styled(s.file_hint, th.dim), input_line(input, th, true), Line::default()];
-            let check = if *burn { "[x]" } else { "[ ]" };
-            lines.push(Line::styled(format!(" {check} {}  (Ctrl+B)", s.file_burn), th.text));
+            let burn_box = if *burn { "[x]" } else { "[ ]" };
+            lines.push(Line::styled(format!(" {burn_box} {}  (Ctrl+B)", s.file_burn), th.text));
+            let enc_box = if *encrypt { "[x]" } else { "[ ]" };
+            lines.push(Line::styled(format!(" {enc_box} {}  (Ctrl+E)", s.file_encrypt), th.text));
+            let wl = word_lang.unwrap_or(s.file_word_auto);
+            lines.push(Line::styled(format!(" {}: {wl}  (Ctrl+W)", s.file_word_lang), th.text));
             if let Some(e) = error {
                 lines.push(Line::styled(format!(" {e}"), th.err));
             }
@@ -806,7 +849,35 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal, area: Rect) {
             }
             f.render_widget(Paragraph::new(lines), inner);
         }
-        Modal::Moderation { person, ban, in_bans, bans, .. } => draw_moderation(f, app, area, *person, *ban, *in_bans, bans),
+        Modal::RegisterLlm { key, name, tagid, focus, reveal, error } => {
+            let rect = centered(area, 74, 13);
+            f.render_widget(Clear, rect);
+            let block = modal_block(app, s.reg_title);
+            let inner = block.inner(rect);
+            f.render_widget(block, rect);
+            let mut lines = vec![
+                Line::styled(format!(" {}", s.reg_key), if *focus == 0 { th.accent } else { th.dim }),
+                masked_input_line(key, th, *focus == 0, *reveal),
+                Line::default(),
+                Line::styled(format!(" {}", s.reg_name), if *focus == 1 { th.accent } else { th.dim }),
+                input_line(name, th, *focus == 1),
+                Line::default(),
+                Line::styled(format!(" {}", s.reg_tagid), if *focus == 2 { th.accent } else { th.dim }),
+                input_line(tagid, th, *focus == 2),
+                Line::default(),
+            ];
+            if let Some(e) = error {
+                lines.push(Line::styled(format!(" {e}"), th.err));
+            }
+            lines.push(Line::styled(format!(" {}", s.reg_hint), th.dim));
+            f.render_widget(Paragraph::new(lines), inner);
+        }
+        Modal::Moderation { person, ban, in_bans, bans, butler_enabled, .. } => draw_moderation(
+            f,
+            app,
+            area,
+            ModerationView { person: *person, ban: *ban, in_bans: *in_bans, bans, butler_enabled: *butler_enabled },
+        ),
         Modal::Actions { index, selected } => {
             let has_file = app.state.messages.get(*index).is_some_and(|m| m.file_url.is_some());
             let mut items = vec![s.act_copy, s.act_reply];
@@ -961,10 +1032,23 @@ fn draw_history(f: &mut Frame, app: &App, area: Rect, selected: usize, diff_scro
     );
 }
 
-fn draw_moderation(f: &mut Frame, app: &App, area: Rect, person: usize, ban: usize, in_bans: bool, bans: &[(String, String)]) {
+fn clean_line_preview(text: &str) -> String {
+    text.replace('\n', " ")
+}
+
+struct ModerationView<'a> {
+    person: usize,
+    ban: usize,
+    in_bans: bool,
+    bans: &'a [(String, String)],
+    butler_enabled: Option<bool>,
+}
+
+fn draw_moderation(f: &mut Frame, app: &App, area: Rect, view: ModerationView<'_>) {
+    let ModerationView { person, ban, in_bans, bans, butler_enabled } = view;
     let th = &app.theme;
     let s = app.s;
-    let rect = centered(area, 80, if app.is_owner() { 18 } else { 7 });
+    let rect = centered(area, 80, if app.is_owner() { 19 } else { 7 });
     f.render_widget(Clear, rect);
     let block = modal_block(app, s.mod_title);
     let inner = block.inner(rect);
@@ -977,7 +1061,7 @@ fn draw_moderation(f: &mut Frame, app: &App, area: Rect, person: usize, ban: usi
         f.render_widget(Paragraph::new(lines), inner);
         return;
     }
-    let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(inner);
+    let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(1), Constraint::Length(1)]).split(inner);
     let cols = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(rows[0]);
     let people = app.state.sorted_participants();
     let psel = person.min(people.len().saturating_sub(1));
@@ -997,5 +1081,11 @@ fn draw_moderation(f: &mut Frame, app: &App, area: Rect, person: usize, ban: usi
         right.push(Line::styled(format!(" {} {}", clip(nick, 20, "…"), clip(id, 12, "…")), style));
     }
     f.render_widget(Paragraph::new(right), cols[1]);
-    f.render_widget(Paragraph::new(Line::styled(clip(s.mod_hint, rows[1].width as usize, "…"), th.dim)), rows[1]);
+    let butler_line = match butler_enabled {
+        Some(true) => Line::styled(format!(" {}", s.mod_butler_on), th.ok),
+        Some(false) => Line::styled(format!(" {}", s.mod_butler_off), th.warn),
+        None => Line::styled(format!(" {}", s.mod_butler_unknown), th.dim),
+    };
+    f.render_widget(Paragraph::new(butler_line), rows[1]);
+    f.render_widget(Paragraph::new(Line::styled(clip(s.mod_hint, rows[2].width as usize, "…"), th.dim)), rows[2]);
 }

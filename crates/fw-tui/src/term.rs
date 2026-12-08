@@ -77,21 +77,35 @@ impl Drop for Term {
 }
 
 /// Reads terminal events on a dedicated thread and forwards them until `stop` is set.
-pub fn spawn_input(tx: UnboundedSender<CtEvent>, stop: Arc<AtomicBool>) {
+pub fn spawn_input(tx: UnboundedSender<CtEvent>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         while !stop.load(Ordering::SeqCst) {
-            match event::poll(Duration::from_millis(200)) {
-                Ok(true) => match event::read() {
-                    Ok(ev) => {
-                        if tx.send(ev).is_err() {
-                            break;
-                        }
+            match event::poll(Duration::from_millis(25)) {
+                Ok(true) => {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
                     }
-                    Err(_) => break,
-                },
+                    match event::read() {
+                        Ok(ev) => {
+                            if tx.send(ev).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
                 Ok(false) => {}
                 Err(_) => break,
             }
         }
-    });
+    })
+}
+
+/// Stops the stdin reader thread and waits until it exits so the next screen owns stdin exclusively.
+pub async fn stop_input(stop: &AtomicBool, handle: std::thread::JoinHandle<()>) {
+    stop.store(true, Ordering::SeqCst);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = handle.join();
+    })
+    .await;
 }

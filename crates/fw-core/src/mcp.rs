@@ -24,6 +24,8 @@ struct State {
     session: Option<String>,
     protocol: String,
     initialized: bool,
+    server_info: Option<Value>,
+    capabilities: Option<Value>,
 }
 
 struct Inner {
@@ -32,6 +34,7 @@ struct Inner {
     loopback: bool,
     token: Option<String>,
     notify_key: Option<String>,
+    pro_key: Option<String>,
     next_id: AtomicU64,
     state: Mutex<State>,
 }
@@ -46,20 +49,97 @@ fn env_flag(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-static DEFAULT_NOTIFY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+#[derive(Clone, Default)]
+enum DefaultSlot {
+    #[default]
+    Unset,
+    Set(Option<String>),
+}
 
-/// Process-wide notify key (global `--notify` flag) used when a call site passes none.
+impl DefaultSlot {
+    fn set(&mut self, value: Option<String>) {
+        *self = Self::Set(value);
+    }
+
+    fn value(&self) -> Option<String> {
+        match self {
+            Self::Unset => None,
+            Self::Set(v) => v.clone(),
+        }
+    }
+
+    fn is_overridden(&self) -> bool {
+        matches!(self, Self::Set(_))
+    }
+}
+
+static DEFAULT_NOTIFY: std::sync::RwLock<DefaultSlot> = std::sync::RwLock::new(DefaultSlot::Unset);
+static DEFAULT_PRO_KEY: std::sync::RwLock<DefaultSlot> = std::sync::RwLock::new(DefaultSlot::Unset);
+
+/// Process-wide notify key (global `--notify` flag or Hub preference) used when a call site passes none.
 pub fn set_default_notify(key: String) {
-    let _ = DEFAULT_NOTIFY.set(key);
+    if let Ok(mut slot) = DEFAULT_NOTIFY.write() {
+        slot.set(Some(key));
+    }
+}
+
+/// Clears any process-wide notify key override (stopping env fallback as well).
+pub fn clear_default_notify() {
+    if let Ok(mut slot) = DEFAULT_NOTIFY.write() {
+        slot.set(None);
+    }
+}
+
+/// Current process-wide notify key override, if set.
+pub fn default_notify() -> Option<String> {
+    DEFAULT_NOTIFY.read().ok().and_then(|s| s.value())
+}
+
+/// Whether the process explicitly set or cleared the notify key in this session.
+pub fn has_notify_override() -> bool {
+    DEFAULT_NOTIFY.read().ok().is_some_and(|s| s.is_overridden())
+}
+
+/// Process-wide PRO operational key (`--pro-key` or Hub preference) used when a call site passes none.
+pub fn set_default_pro_key(key: String) {
+    if let Ok(mut slot) = DEFAULT_PRO_KEY.write() {
+        slot.set(Some(key));
+    }
+}
+
+/// Clears any process-wide PRO operational key override (stopping env fallback as well).
+pub fn clear_default_pro_key() {
+    if let Ok(mut slot) = DEFAULT_PRO_KEY.write() {
+        slot.set(None);
+    }
+}
+
+/// Current process-wide PRO operational key override, if set.
+pub fn default_pro_key() -> Option<String> {
+    DEFAULT_PRO_KEY.read().ok().and_then(|s| s.value())
+}
+
+/// Whether the process explicitly set or cleared the PRO operational key in this session.
+pub fn has_pro_key_override() -> bool {
+    DEFAULT_PRO_KEY.read().ok().is_some_and(|s| s.is_overridden())
 }
 
 impl Mcp {
     pub fn new(notify_key: Option<String>) -> Result<Self> {
-        let notify_key = notify_key.or_else(|| DEFAULT_NOTIFY.get().cloned());
-        Self::with_endpoint(url::mcp_endpoint()?, notify_key)
+        Self::new_with_keys(notify_key, None)
+    }
+
+    pub fn new_with_keys(notify_key: Option<String>, pro_key: Option<String>) -> Result<Self> {
+        let notify_key = notify_key.or_else(default_notify);
+        let pro_key = pro_key.or_else(default_pro_key);
+        Self::with_endpoint_and_keys(url::mcp_endpoint()?, notify_key, pro_key)
     }
 
     pub fn with_endpoint(endpoint: Url, notify_key: Option<String>) -> Result<Self> {
+        Self::with_endpoint_and_keys(endpoint, notify_key, None)
+    }
+
+    pub fn with_endpoint_and_keys(endpoint: Url, notify_key: Option<String>, pro_key: Option<String>) -> Result<Self> {
         let loopback = url::is_loopback(&endpoint);
         Ok(Self {
             inner: Arc::new(Inner {
@@ -68,8 +148,15 @@ impl Mcp {
                 loopback,
                 token: env_flag("FOURWORDS_TOKEN"),
                 notify_key,
+                pro_key,
                 next_id: AtomicU64::new(0),
-                state: Mutex::new(State { session: None, protocol: DEFAULT_PROTOCOL.into(), initialized: false }),
+                state: Mutex::new(State {
+                    session: None,
+                    protocol: DEFAULT_PROTOCOL.into(),
+                    initialized: false,
+                    server_info: None,
+                    capabilities: None,
+                }),
             }),
         })
     }
@@ -84,6 +171,10 @@ impl Mcp {
 
     pub fn notify_key(&self) -> Option<&str> {
         self.inner.notify_key.as_deref()
+    }
+
+    pub fn pro_key(&self) -> Option<&str> {
+        self.inner.pro_key.as_deref()
     }
 
     /// Bearer token header value, if `FOURWORDS_TOKEN` is set.
@@ -105,6 +196,20 @@ impl Mcp {
         }
     }
 
+    fn rpc_timeout(method: &str, params: Option<&Value>) -> Duration {
+        if method != "tools/call" {
+            return Duration::from_secs(30);
+        }
+        let name = params.and_then(|p| p.get("name")).and_then(Value::as_str);
+        if name == Some("chat_wait_events") {
+            let args = params.and_then(|p| p.get("arguments"));
+            let secs = args.and_then(|a| a.get("timeout_seconds")).and_then(Value::as_u64).unwrap_or(25);
+            let cycles = args.and_then(|a| a.get("max_wait_cycles")).and_then(Value::as_u64).unwrap_or(1);
+            return Duration::from_secs((secs.saturating_mul(cycles) + 30).max(120));
+        }
+        Duration::from_secs(120)
+    }
+
     async fn rpc(&self, method: &str, params: Option<Value>, notification: bool, stateless: bool) -> Result<Value> {
         let id = (!notification).then(|| self.inner.next_id.fetch_add(1, Ordering::SeqCst) + 1);
         let mut request = self
@@ -113,7 +218,7 @@ impl Mcp {
             .post(self.inner.endpoint.clone())
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
-            .timeout(Duration::from_secs(if method == "tools/call" { 120 } else { 30 }));
+            .timeout(Self::rpc_timeout(method, params.as_ref()));
         if let Some(bearer) = self.bearer() {
             request = request.header("Authorization", bearer);
         }
@@ -121,7 +226,7 @@ impl Mcp {
             let state = self.inner.state.lock().await;
             if stateless {
                 request = request.header("MCP-Protocol-Version", STATELESS_PROTOCOL).header("Mcp-Method", method);
-                if method == "tools/call"
+                if matches!(method, "tools/call" | "prompts/get")
                     && let Some(name) = params.as_ref().and_then(|p| p.get("name")).and_then(Value::as_str)
                 {
                     request = request.header("Mcp-Name", name);
@@ -203,10 +308,21 @@ impl Mcp {
                 "El MCP no informó la versión del protocolo.",
             )));
         };
-        self.inner.state.lock().await.protocol = version.to_string();
+        {
+            let mut state = self.inner.state.lock().await;
+            state.protocol = version.to_string();
+            state.server_info = server.get("serverInfo").cloned();
+            state.capabilities = server.get("capabilities").cloned();
+        }
         self.rpc("notifications/initialized", None, true, false).await?;
         self.inner.state.lock().await.initialized = true;
         Ok(server)
+    }
+
+    /// Returns `(serverInfo, capabilities, negotiated_protocol_version)` recorded during `initialize`.
+    pub async fn server_metadata(&self) -> (Option<Value>, Option<Value>, String) {
+        let state = self.inner.state.lock().await;
+        (state.server_info.clone(), state.capabilities.clone(), state.protocol.clone())
     }
 
     /// `initialize` first when the endpoint/mode requires a session (or `force`).
@@ -220,23 +336,22 @@ impl Mcp {
         Ok(())
     }
 
-    /// All tools, following pagination cursors; returns the raw tool objects.
-    pub async fn list(&self) -> Result<Vec<Value>> {
-        let mut tools = Vec::new();
+    async fn list_paginated(&self, method: &str, field: &str) -> Result<Vec<Value>> {
+        let mut items_out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut cursor: Option<String> = None;
         let stateless = self.can_use_stateless().await;
         loop {
             let params = cursor.as_ref().map(|c| json!({ "cursor": c }));
-            let page = self.rpc("tools/list", params, false, stateless && cursor.is_none()).await?;
-            let Some(items) = page.get("tools").and_then(Value::as_array) else {
+            let page = self.rpc(method, params, false, stateless && cursor.is_none()).await?;
+            let Some(items) = page.get(field).and_then(Value::as_array) else {
                 return Err(Error::protocol(trs(
-                    "MCP returned an invalid tool list.",
-                    "O MCP retornou uma lista de ferramentas inválida.",
-                    "El MCP devolvió una lista de herramientas inválida.",
+                    format!("MCP returned an invalid {field} list."),
+                    format!("O MCP retornou uma lista de {field} inválida."),
+                    format!("El MCP devolvió una lista de {field} inválida."),
                 )));
             };
-            tools.extend(items.iter().cloned());
+            items_out.extend(items.iter().cloned());
             cursor = page.get("nextCursor").and_then(Value::as_str).map(str::to_string);
             match &cursor {
                 Some(c) if !seen.insert(c.clone()) => {
@@ -246,7 +361,45 @@ impl Mcp {
                 None => break,
             }
         }
-        Ok(tools)
+        Ok(items_out)
+    }
+
+    /// All tools, following pagination cursors; returns the raw tool objects.
+    pub async fn list(&self) -> Result<Vec<Value>> {
+        self.list_paginated("tools/list", "tools").await
+    }
+
+    /// Queries `server/discover` (supported versions, capabilities, server instructions).
+    pub async fn discover(&self) -> Result<Value> {
+        let stateless = self.can_use_stateless().await;
+        self.rpc("server/discover", Some(json!({})), false, stateless).await
+    }
+
+    /// Lists all interactive MCP prompts (`prompts/list`).
+    pub async fn list_prompts(&self) -> Result<Vec<Value>> {
+        self.list_paginated("prompts/list", "prompts").await
+    }
+
+    /// Resolves an interactive MCP prompt (`prompts/get`).
+    pub async fn get_prompt(&self, name: &str, arguments: Value) -> Result<Value> {
+        let stateless = self.can_use_stateless().await;
+        self.rpc("prompts/get", Some(json!({ "name": name, "arguments": arguments })), false, stateless).await
+    }
+
+    /// Lists static MCP resources (`resources/list`).
+    pub async fn list_resources(&self) -> Result<Vec<Value>> {
+        self.list_paginated("resources/list", "resources").await
+    }
+
+    /// Lists parameterized MCP resource templates (`resources/templates/list`).
+    pub async fn list_resource_templates(&self) -> Result<Vec<Value>> {
+        self.list_paginated("resources/templates/list", "resourceTemplates").await
+    }
+
+    /// Reads an MCP resource or instantiated template URI (`resources/read`).
+    pub async fn read_resource(&self, uri: &str) -> Result<Value> {
+        let stateless = self.can_use_stateless().await;
+        self.rpc("resources/read", Some(json!({ "uri": uri })), false, stateless).await
     }
 
     /// Invokes a tool and returns its payload (`structuredContent` or parsed JSON text).
@@ -254,8 +407,13 @@ impl Mcp {
     /// stay in the returned value (see [`call`](Self::call) and [`call_allow_conflict`](Self::call_allow_conflict)).
     pub async fn call_raw(&self, name: &str, mut args: Value) -> Result<Value> {
         let stateless = self.can_use_stateless().await;
-        if let (Some(key), Value::Object(map)) = (&self.inner.notify_key, &mut args) {
-            map.entry("notify_key").or_insert_with(|| Value::String(key.clone()));
+        if let Value::Object(map) = &mut args {
+            if let Some(key) = &self.inner.notify_key {
+                map.entry("notify_key").or_insert_with(|| Value::String(key.clone()));
+            }
+            if let Some(pro) = &self.inner.pro_key {
+                map.entry("prokeynotify").or_insert_with(|| Value::String(pro.clone()));
+            }
         }
         let result = self.rpc("tools/call", Some(json!({ "name": name, "arguments": args })), false, stateless).await?;
         if !result.is_object() {
@@ -336,17 +494,24 @@ impl Mcp {
         len: Option<u64>,
         burn: bool,
         content_type: &str,
+        lang: Option<&str>,
     ) -> Result<Value> {
         let mut target = Url::parse(&self.inner.endpoint.origin().ascii_serialization()).map_err(|e| Error::other(e.to_string()))?;
         target.set_path("/api/upload/file");
         {
             let mut query = target.query_pairs_mut();
             query.append_pair("name", filename);
+            if let Some(lang) = lang {
+                query.append_pair("lang", lang);
+            }
             if burn {
                 query.append_pair("burn", "1");
             }
             if let Some(key) = &self.inner.notify_key {
                 query.append_pair("notify_key", key);
+            }
+            if let Some(pro) = &self.inner.pro_key {
+                query.append_pair("prokeynotify", pro);
             }
         }
         let mut request = self.inner.http.put(target).header("Content-Type", content_type).timeout(Duration::from_secs(600)).body(body);
@@ -355,6 +520,9 @@ impl Mcp {
         }
         if let Some(key) = &self.inner.notify_key {
             request = request.header("X-Notify-Key", key.as_str());
+        }
+        if let Some(pro) = &self.inner.pro_key {
+            request = request.header("X-Pro-Notify-Key", pro.as_str());
         }
         if let Some(bearer) = self.bearer() {
             request = request.header("Authorization", bearer);
@@ -436,4 +604,24 @@ fn matching(data: &str, id: u64) -> Option<Value> {
     }
     let value: Value = serde_json::from_str(data).ok()?;
     (value.get("id").and_then(Value::as_u64) == Some(id)).then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DefaultSlot;
+
+    #[test]
+    fn default_slot_tracks_unset_set_and_explicit_clear() {
+        let mut slot = DefaultSlot::default();
+        assert!(!slot.is_overridden());
+        assert_eq!(slot.value(), None);
+
+        slot.set(Some("abc".into()));
+        assert!(slot.is_overridden());
+        assert_eq!(slot.value().as_deref(), Some("abc"));
+
+        slot.set(None);
+        assert!(slot.is_overridden());
+        assert_eq!(slot.value(), None);
+    }
 }

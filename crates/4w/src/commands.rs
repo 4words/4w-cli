@@ -23,7 +23,7 @@ pub enum Output {
     },
 }
 
-const LLM_OPTS: [Opt; 4] = [string("llm-key"), string("llm-name"), string("key-file"), flag("from-history")];
+const LLM_OPTS: [Opt; 5] = [string("llm-key"), string("llm-name"), string("tagid"), string("key-file"), flag("from-history")];
 
 fn with_llm(extra: &[Opt]) -> Vec<Opt> {
     let mut all = extra.to_vec();
@@ -39,31 +39,45 @@ fn unknown_command(command: &str) -> Error {
     ))
 }
 
+#[derive(Clone, Default)]
+struct Keys {
+    notify: Option<String>,
+    pro: Option<String>,
+}
+
 pub async fn execute(raw_args: &[String], ctx: &Ctx) -> Result<Output> {
-    let (args, flag_notify) = extract_global_notify(raw_args)?;
+    let (after_notify, flag_notify) = extract_global_notify(raw_args)?;
+    let (args, flag_pro) = extract_global_pro_key(&after_notify)?;
     let notify = match flag_notify {
         Some(key) => Some(key),
+        None if fw_core::mcp::has_notify_override() => fw_core::mcp::default_notify(),
         None => normalize_notify_key(std::env::var("FOURWORDS_NOTIFY_KEY").ok().as_deref())?,
     };
+    let pro = match flag_pro {
+        Some(p) => resolve_pro_key(Some(p))?,
+        None if fw_core::mcp::has_pro_key_override() => fw_core::mcp::default_pro_key(),
+        None => resolve_pro_key(None)?,
+    };
+    let keys = Keys { notify, pro };
     let Some((command, rest)) = args.split_first() else {
         return Err(unknown_command("undefined"));
     };
     let output = match command.as_str() {
-        "doctor" => doctor(rest, notify).await?,
+        "doctor" => doctor(rest, &keys).await?,
         "update" => crate::update::command(rest).await?,
         "uninstall" => crate::update::uninstall(rest).await?,
         "lang" => lang_command(rest)?,
         "history" => history_command(rest)?,
-        "get" => return get_command(rest, notify).await,
+        "get" => return get_command(rest, &keys).await,
         "delete" => {
             exact(rest, 1, "delete DELETE_URL")?;
-            let mcp = ready(notify, false).await?;
+            let mcp = ready(&keys, false).await?;
             mcp.call("delete_content", json!({ "delete_url": rest[0] })).await?
         }
-        "text" => text_command(rest, ctx, notify).await?,
-        "file" => file_command(rest, notify).await?,
-        "room" => room_command(rest, ctx, notify).await?,
-        "mcp" => mcp_command(rest, ctx, notify).await?,
+        "text" => text_command(rest, ctx, &keys).await?,
+        "file" => file_command(rest, &keys).await?,
+        "room" => room_command(rest, ctx, &keys).await?,
+        "mcp" => return mcp_command(rest, ctx, &keys).await,
         other => return Err(unknown_command(other)),
     };
     let full = match (command.as_str(), rest.first()) {
@@ -74,17 +88,38 @@ pub async fn execute(raw_args: &[String], ctx: &Ctx) -> Result<Output> {
     Ok(Output::Json(output))
 }
 
-async fn ready(notify: Option<String>, force: bool) -> Result<Mcp> {
-    let mcp = Mcp::new(notify)?;
+async fn ready(keys: &Keys, force: bool) -> Result<Mcp> {
+    let mcp = Mcp::new_with_keys(keys.notify.clone(), keys.pro.clone())?;
     mcp.ensure_ready(force).await?;
     Ok(mcp)
 }
 
-async fn doctor(rest: &[String], notify: Option<String>) -> Result<Value> {
+async fn doctor(rest: &[String], keys: &Keys) -> Result<Value> {
     exact(rest, 0, "doctor")?;
-    let mcp = ready(notify, true).await?;
+    let mcp = ready(keys, true).await?;
     let tools = mcp.list().await?;
-    Ok(json!({ "ok": true, "version": fw_core::VERSION, "tools": tools.len() }))
+    let (server_info, capabilities, protocol) = mcp.server_metadata().await;
+    let mut out = json!({ "ok": true, "version": fw_core::VERSION, "tools": tools.len() });
+    if let Some(info) = server_info {
+        out["server"] = info;
+        out["protocol"] = json!(protocol);
+    }
+    if let Some(caps) = capabilities {
+        if caps.get("prompts").is_some()
+            && let Ok(prompts) = mcp.list_prompts().await
+        {
+            out["prompts"] = json!(prompts.len());
+        }
+        if caps.get("resources").is_some() {
+            if let Ok(resources) = mcp.list_resources().await {
+                out["resources"] = json!(resources.len());
+            }
+            if let Ok(templates) = mcp.list_resource_templates().await {
+                out["resource_templates"] = json!(templates.len());
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn lang_command(rest: &[String]) -> Result<Value> {
@@ -128,10 +163,10 @@ fn history_command(rest: &[String]) -> Result<Value> {
     Ok(json!({ "ok": true, "count": items.len(), "items": items }))
 }
 
-async fn get_command(rest: &[String], notify: Option<String>) -> Result<Output> {
+async fn get_command(rest: &[String], keys: &Keys) -> Result<Output> {
     let p = args::parse(rest, &[string_short("output", 'o'), flag("raw"), string("key")])?;
     exact(&p.positionals, 1, "get LINK_OR_COMBO [--output FILE] [--raw] [--key KEY]")?;
-    let mcp = Mcp::new(notify)?;
+    let mcp = Mcp::new_with_keys(keys.notify.clone(), keys.pro.clone())?;
     let (meta, raw) = fetch_link(mcp.endpoint(), &p.positionals[0], p.get("output"), p.flag("raw"), p.get("key")).await?;
     vault::save_entry("get", &meta);
     Ok(match raw {
@@ -145,12 +180,17 @@ fn burn_flag(p: &args::Parsed) -> bool {
     !p.flag("no-burn")
 }
 
-async fn text_command(rest: &[String], ctx: &Ctx, notify: Option<String>) -> Result<Value> {
-    let p = args::parse(rest, &[flag("burn"), flag("no-burn"), flag("encrypt"), string("file")])?;
+async fn text_command(rest: &[String], ctx: &Ctx, keys: &Keys) -> Result<Value> {
+    let p = args::parse(rest, &[flag("burn"), flag("no-burn"), flag("encrypt"), string("file"), string("word-lang")])?;
     let burn = burn_flag(&p);
     let encrypt = p.flag("encrypt");
+    let word_lang = resolve_word_lang(p.get("word-lang"))?;
     let path = p.get("file");
-    exact(&p.positionals, if path.is_none() { 1 } else { 0 }, "text TEXT|-|--file FILE [--burn|--no-burn] [--encrypt]")?;
+    exact(
+        &p.positionals,
+        if path.is_none() { 1 } else { 0 },
+        "text TEXT|-|--file FILE [--burn|--no-burn] [--encrypt] [--word-lang pt|en|es]",
+    )?;
     let mut content = match (path, p.positionals.first()) {
         (Some(path), _) => read_text(path, 100_000, ctx.input.as_deref()).await?,
         (None, Some(arg)) if arg == "-" => read_text("-", 100_000, ctx.input.as_deref()).await?,
@@ -170,8 +210,10 @@ async fn text_command(rest: &[String], ctx: &Ctx, notify: Option<String>) -> Res
         content = payload;
         key = Some(k);
     }
-    let mcp = ready(notify, false).await?;
-    let out = mcp.call("upload_text", json!({ "content": content, "burn": burn })).await?;
+    let mcp = ready(keys, false).await?;
+    let out = mcp
+        .call("upload_text", compact(vec![("content", s(&content)), ("burn", Some(Value::Bool(burn))), ("lang", opt_s(word_lang))]))
+        .await?;
     Ok(match key {
         Some(k) => crypto::attach_key_fragment(out, &k),
         None => out,
@@ -184,11 +226,12 @@ fn file_stream_body(path: &str) -> Result<reqwest::Body> {
     Ok(reqwest::Body::wrap_stream(stream))
 }
 
-async fn file_command(rest: &[String], notify: Option<String>) -> Result<Value> {
-    let p = args::parse(rest, &[flag("burn"), flag("no-burn"), flag("encrypt"), flag("stream"), string("type")])?;
+async fn file_command(rest: &[String], keys: &Keys) -> Result<Value> {
+    let p = args::parse(rest, &[flag("burn"), flag("no-burn"), flag("encrypt"), flag("stream"), string("type"), string("word-lang")])?;
     let burn = burn_flag(&p);
     let encrypt = p.flag("encrypt");
-    exact(&p.positionals, 1, "file FILE [--burn|--no-burn] [--stream] [--encrypt] [--type MIME]")?;
+    let word_lang = resolve_word_lang(p.get("word-lang"))?;
+    exact(&p.positionals, 1, "file FILE [--burn|--no-burn] [--stream] [--encrypt] [--type MIME] [--word-lang pt|en|es]")?;
     let path = p.positionals[0].as_str();
     let use_stream_flag = p.flag("stream");
     let mime = p.get("type");
@@ -197,8 +240,8 @@ async fn file_command(rest: &[String], notify: Option<String>) -> Result<Value> 
     let name = file_name(path);
 
     if !encrypt && (use_stream_flag || size > MAX_FILE) {
-        let mcp = Mcp::new(notify)?;
-        return mcp.upload_file_stream(&name, file_stream_body(path)?, Some(size), burn, content_type).await;
+        let mcp = Mcp::new_with_keys(keys.notify.clone(), keys.pro.clone())?;
+        return mcp.upload_file_stream(&name, file_stream_body(path)?, Some(size), burn, content_type, word_lang).await;
     }
     let raw = file_bytes(path, if encrypt { MAX_FILE - 64 } else { MAX_FILE }).await?;
     let (payload, key) = if encrypt {
@@ -208,12 +251,12 @@ async fn file_command(rest: &[String], notify: Option<String>) -> Result<Value> 
         (raw, None)
     };
     let out = if use_stream_flag {
-        let mcp = Mcp::new(notify)?;
+        let mcp = Mcp::new_with_keys(keys.notify.clone(), keys.pro.clone())?;
         let len = payload.len() as u64;
-        mcp.upload_file_stream(&name, reqwest::Body::from(payload), Some(len), burn, content_type).await?
+        mcp.upload_file_stream(&name, reqwest::Body::from(payload), Some(len), burn, content_type, word_lang).await?
     } else {
         use base64::Engine;
-        let mcp = ready(notify, false).await?;
+        let mcp = ready(keys, false).await?;
         mcp.call(
             "upload_file",
             compact(vec![
@@ -221,6 +264,7 @@ async fn file_command(rest: &[String], notify: Option<String>) -> Result<Value> 
                 ("content_base64", s(&base64::engine::general_purpose::STANDARD.encode(&payload))),
                 ("content_type", opt_s(mime)),
                 ("burn", Some(Value::Bool(burn))),
+                ("lang", opt_s(word_lang)),
             ]),
         )
         .await?
@@ -231,24 +275,97 @@ async fn file_command(rest: &[String], notify: Option<String>) -> Result<Value> 
     })
 }
 
-async fn mcp_command(rest: &[String], ctx: &Ctx, notify: Option<String>) -> Result<Value> {
-    let usage_line = || Error::usage(format!("{}: 4w mcp list | 4w mcp call TOOL [JSON|-]", tr("Usage", "Uso", "Uso")));
+async fn read_json_object(raw: &str, ctx: &Ctx) -> Result<Value> {
+    let text = if raw == "-" { read_text("-", 40 * 1024 * 1024, ctx.input.as_deref()).await? } else { raw.to_string() };
+    let params: Value = serde_json::from_str(&text).map_err(|e| Error::usage(e.to_string()))?;
+    if !params.is_object() {
+        return Err(Error::usage(trs("Expected a JSON object.", "Esperava um objeto JSON.", "Se esperaba un objeto JSON.")));
+    }
+    Ok(params)
+}
+
+async fn mcp_command(rest: &[String], ctx: &Ctx, keys: &Keys) -> Result<Output> {
+    let usage_line =
+        || Error::usage(format!("{}: 4w mcp <list|call|discover|prompts|prompt|resources|read|skill> [ARGS]", tr("Usage", "Uso", "Uso")));
     match rest.first().map(String::as_str) {
         Some("list") => {
             exact(rest, 1, "mcp list")?;
-            let mcp = ready(notify, false).await?;
-            Ok(Value::Array(mcp.list().await?))
+            let mcp = ready(keys, false).await?;
+            Ok(Output::Json(Value::Array(mcp.list().await?)))
+        }
+        Some("discover") => {
+            exact(rest, 1, "mcp discover")?;
+            let mcp = ready(keys, false).await?;
+            Ok(Output::Json(mcp.discover().await?))
+        }
+        Some("prompts") => {
+            exact(rest, 1, "mcp prompts")?;
+            let mcp = ready(keys, false).await?;
+            Ok(Output::Json(Value::Array(mcp.list_prompts().await?)))
+        }
+        Some("prompt") => {
+            let p = args::parse(&rest[1..], &[flag("raw")])?;
+            if p.positionals.is_empty() || p.positionals.len() > 2 {
+                return Err(usage("mcp prompt NAME [JSON|-] [--raw]"));
+            }
+            let name = &p.positionals[0];
+            let raw = p.positionals.get(1).map(String::as_str).unwrap_or("{}");
+            let params = read_json_object(raw, ctx).await?;
+            let mcp = ready(keys, false).await?;
+            let meta = mcp.get_prompt(name, params).await?;
+            if p.flag("raw") {
+                let text = meta
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .map(|msgs| {
+                        msgs.iter().filter_map(|m| m.pointer("/content/text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n\n")
+                    })
+                    .unwrap_or_default();
+                return Ok(Output::Raw { meta, payload: RawPayload { text: Some(text), bytes: Vec::new() } });
+            }
+            Ok(Output::Json(meta))
+        }
+        Some("resources") => {
+            exact(rest, 1, "mcp resources")?;
+            let mcp = ready(keys, false).await?;
+            let resources = mcp.list_resources().await?;
+            let templates = mcp.list_resource_templates().await?;
+            Ok(Output::Json(json!({ "ok": true, "resources": resources, "resourceTemplates": templates })))
+        }
+        Some("read") | Some("skill") => {
+            let is_skill = rest[0] == "skill";
+            let p = args::parse(&rest[1..], &[flag("raw")])?;
+            let uri = if is_skill {
+                exact(&p.positionals, 0, "mcp skill [--raw]")?;
+                "skill://fourwords-collaboration/SKILL.md"
+            } else {
+                exact(&p.positionals, 1, "mcp read URI [--raw]")?;
+                p.positionals[0].as_str()
+            };
+            let mcp = ready(keys, false).await?;
+            let meta = mcp.read_resource(uri).await?;
+            if p.flag("raw") {
+                let item = meta.get("contents").and_then(Value::as_array).and_then(|c| c.first());
+                if let Some(text) = item.and_then(|c| c.get("text")).and_then(Value::as_str) {
+                    return Ok(Output::Raw { meta: meta.clone(), payload: RawPayload { text: Some(text.to_string()), bytes: Vec::new() } });
+                }
+                if let Some(b64) = item.and_then(|c| c.get("blob")).and_then(Value::as_str) {
+                    use base64::Engine;
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| Error::protocol(e.to_string()))?;
+                    return Ok(Output::Raw { meta, payload: RawPayload { text: None, bytes } });
+                }
+                return Ok(Output::Raw { meta, payload: RawPayload { text: Some(String::new()), bytes: Vec::new() } });
+            }
+            Ok(Output::Json(meta))
         }
         Some("call") if (2..=3).contains(&rest.len()) => {
             let name = &rest[1];
             let raw = rest.get(2).map(String::as_str).unwrap_or("{}");
-            let text = if raw == "-" { read_text("-", 40 * 1024 * 1024, ctx.input.as_deref()).await? } else { raw.to_string() };
-            let params: Value = serde_json::from_str(&text).map_err(|e| Error::usage(e.to_string()))?;
-            if !params.is_object() {
-                return Err(Error::usage(trs("Expected a JSON object.", "Esperava um objeto JSON.", "Se esperaba un objeto JSON.")));
-            }
-            let mcp = ready(notify, false).await?;
-            mcp.call(name, params).await
+            let params = read_json_object(raw, ctx).await?;
+            let mcp = ready(keys, false).await?;
+            let out = mcp.call(name, params).await?;
+            vault::save_entry("mcp call", &out);
+            Ok(Output::Json(out))
         }
         _ => Err(usage_line()),
     }
@@ -260,7 +377,7 @@ fn auth_pairs(p: &args::Parsed, room: Option<&str>) -> Result<Vec<(&'static str,
     LlmFlags::from(p).resolve(room)
 }
 
-async fn room_command(rest: &[String], ctx: &Ctx, notify: Option<String>) -> Result<Value> {
+async fn room_command(rest: &[String], ctx: &Ctx, keys: &Keys) -> Result<Value> {
     let Some((action, room_args)) = rest.split_first() else {
         return Err(Error::usage(trs(
             "Unknown room action. See 4w --help.",
@@ -270,24 +387,35 @@ async fn room_command(rest: &[String], ctx: &Ctx, notify: Option<String>) -> Res
     };
     match action.as_str() {
         "create" => {
-            let p = args::parse(room_args, &[string("doc"), string("message"), string("llm-name"), flag("no-join")])?;
-            exact(&p.positionals, 0, "room create [--doc FILE] [--message TEXT] [--llm-name NAME] [--no-join]")?;
+            let p = args::parse(
+                room_args,
+                &[string("doc"), string("message"), string("llm-name"), string("tagid"), string("word-lang"), flag("no-join")],
+            )?;
+            exact(
+                &p.positionals,
+                0,
+                "room create [--doc FILE] [--message TEXT] [--llm-name NAME] [--tagid TAG] [--word-lang pt|en|es] [--no-join]",
+            )?;
             let markdown = match p.get("doc") {
-                Some(path) => Some(read_text(path, 200_000, ctx.input.as_deref()).await?),
+                Some(path) => Some(read_text(path, MAX_MARKDOWN_BYTES, ctx.input.as_deref()).await?),
                 None => None,
             };
-            if markdown.as_deref().is_some_and(|m| utf16_len(m) > 50_000) {
-                return Err(markdown_too_long());
+            if let Some(m) = markdown.as_deref() {
+                check_markdown_len(m)?;
             }
             let llm_name =
                 p.get("llm-name").map(str::to_string).or_else(|| std::env::var("FOURWORDS_LLM_NAME").ok().filter(|v| !v.is_empty()));
+            let tagid = resolve_tagid(p.get("tagid"))?;
+            let word_lang = resolve_word_lang(p.get("word-lang"))?;
             let args = compact(vec![
                 ("initial_markdown", markdown.map(Value::String)),
                 ("initial_message", opt_s(p.get("message"))),
                 ("llm_name", llm_name.map(Value::String)),
+                ("tagid", tagid.map(Value::String)),
+                ("lang", opt_s(word_lang)),
                 ("join_on_create", p.flag("no-join").then_some(Value::Bool(false))),
             ]);
-            ready(notify, false).await?.call("chat_create", args).await
+            ready(keys, false).await?.call("chat_create", args).await
         }
         "messages" => {
             let p = args::parse(room_args, &with_llm(&[string("since"), flag("mentions-only"), string("nick")]))?;
@@ -300,7 +428,7 @@ async fn room_command(rest: &[String], ctx: &Ctx, notify: Option<String>) -> Res
                 ("nick", opt_s(p.get("nick"))),
             ];
             pairs.extend(auth_pairs(&p, Some(room))?);
-            ready(notify, false).await?.call("chat_messages", compact(pairs)).await
+            ready(keys, false).await?.call("chat_messages", compact(pairs)).await
         }
         "join" | "doc" | "participants" | "nick" => {
             let p = args::parse(room_args, &LLM_OPTS)?;
@@ -314,11 +442,11 @@ async fn room_command(rest: &[String], ctx: &Ctx, notify: Option<String>) -> Res
             };
             let mut pairs = vec![("url", s(room))];
             pairs.extend(auth_pairs(&p, Some(room))?);
-            ready(notify, false).await?.call(tool, compact(pairs)).await
+            ready(keys, false).await?.call(tool, compact(pairs)).await
         }
         "register-llm" => {
             let p = args::parse(room_args, &LLM_OPTS)?;
-            exact(&p.positionals, 1, "room register-llm ROOM --llm-key KEY [--llm-name NAME]")?;
+            exact(&p.positionals, 1, "room register-llm ROOM --llm-key KEY [--llm-name NAME] [--tagid TAG]")?;
             let room = p.positionals[0].as_str();
             let auth = auth_pairs(&p, Some(room))?;
             let has_key =
@@ -332,35 +460,144 @@ async fn room_command(rest: &[String], ctx: &Ctx, notify: Option<String>) -> Res
             }
             let mut pairs = vec![("url", s(room))];
             pairs.extend(auth);
-            ready(notify, false).await?.call("chat_register_llm", compact(pairs)).await
+            ready(keys, false).await?.call("chat_register_llm", compact(pairs)).await
         }
         "send" => {
-            let p = args::parse(room_args, &with_llm(&[string("nick")]))?;
-            exact(&p.positionals, 2, "room send ROOM TEXT [--nick NICK]")?;
+            let p = args::parse(
+                room_args,
+                &with_llm(&[string("nick"), string("file-url"), string("file-format"), string("filename"), string("delete-url")]),
+            )?;
+            let file_url = p.get("file-url");
+            let count_ok = if file_url.is_some() { (1..=2).contains(&p.positionals.len()) } else { p.positionals.len() == 2 };
+            if !count_ok {
+                return Err(usage("room send ROOM TEXT|- [--nick NICK] [--file-url URL] [--file-format FMT] [--filename NAME]"));
+            }
             let room = p.positionals[0].as_str();
-            let mut pairs = vec![("url", s(room)), ("text", s(&p.positionals[1])), ("nick", opt_s(p.get("nick")))];
+            let text = match p.positionals.get(1).map(String::as_str) {
+                Some("-") => Some(read_text("-", MAX_MESSAGE_BYTES, ctx.input.as_deref()).await?),
+                Some(t) => Some(t.to_string()),
+                None => None,
+            };
+            if let Some(t) = text.as_deref()
+                && t.chars().count() > MAX_MESSAGE_CHARS
+            {
+                return Err(message_too_long());
+            }
+            let mut pairs = vec![
+                ("url", s(room)),
+                ("text", text.map(Value::String)),
+                ("nick", opt_s(p.get("nick"))),
+                ("file_url", opt_s(file_url)),
+                ("file_format", opt_s(p.get("file-format"))),
+                ("filename", opt_s(p.get("filename"))),
+                ("delete_url", opt_s(p.get("delete-url"))),
+            ];
             pairs.extend(auth_pairs(&p, Some(room))?);
-            ready(notify, false).await?.call("chat_send", compact(pairs)).await
+            ready(keys, false).await?.call("chat_send", compact(pairs)).await
         }
         "send-file" => {
             use base64::Engine;
-            let p = args::parse(room_args, &with_llm(&[string("text"), string("nick"), flag("burn"), flag("no-burn")]))?;
-            exact(&p.positionals, 2, "room send-file ROOM FILE [--text MESSAGE] [--burn|--no-burn]")?;
+            let p = args::parse(
+                room_args,
+                &with_llm(&[
+                    string("text"),
+                    string("nick"),
+                    flag("burn"),
+                    flag("no-burn"),
+                    flag("stream"),
+                    flag("encrypt"),
+                    string("type"),
+                    string("word-lang"),
+                ]),
+            )?;
+            exact(&p.positionals, 2, "room send-file ROOM FILE [--text MESSAGE] [--burn|--no-burn] [--stream] [--encrypt] [--type MIME]")?;
             let room = p.positionals[0].as_str();
             let file = p.positionals[1].as_str();
-            let bytes = file_bytes(file, MAX_FILE).await?;
+            let burn = burn_flag(&p);
+            let encrypt = p.flag("encrypt");
+            let stream_flag = p.flag("stream");
+            let word_lang = resolve_word_lang(p.get("word-lang"))?;
+            let mime = p.get("type");
+            let content_type = mime.unwrap_or("application/octet-stream");
+            let name = file_name(file);
+            let auth = auth_pairs(&p, Some(room))?;
+
+            if !encrypt && !stream_flag {
+                let size = file_stat_size(file, MAX_STREAM_FILE).await?;
+                if size <= MAX_FILE {
+                    let bytes = file_bytes(file, MAX_FILE).await?;
+                    let mut pairs = vec![
+                        ("url", s(room)),
+                        ("filename", s(&name)),
+                        ("content_base64", s(&base64::engine::general_purpose::STANDARD.encode(bytes))),
+                        ("text", opt_s(p.get("text"))),
+                        ("nick", opt_s(p.get("nick"))),
+                        ("burn", Some(Value::Bool(burn))),
+                    ];
+                    pairs.extend(auth);
+                    return ready(keys, false).await?.call("chat_send_file", compact(pairs)).await;
+                }
+            }
+
+            let size = file_stat_size(file, MAX_STREAM_FILE).await?;
+            let uploaded = if !encrypt {
+                let mcp = Mcp::new_with_keys(keys.notify.clone(), keys.pro.clone())?;
+                mcp.upload_file_stream(&name, file_stream_body(file)?, Some(size), burn, content_type, word_lang).await?
+            } else {
+                let raw = file_bytes(file, MAX_FILE - 64).await?;
+                let (blob, enc_key) = crypto::encrypt_file(&raw)?;
+                let out = if stream_flag {
+                    let mcp = Mcp::new_with_keys(keys.notify.clone(), keys.pro.clone())?;
+                    let len = blob.len() as u64;
+                    mcp.upload_file_stream(&name, reqwest::Body::from(blob), Some(len), burn, content_type, word_lang).await?
+                } else {
+                    let mcp = ready(keys, false).await?;
+                    mcp.call(
+                        "upload_file",
+                        compact(vec![
+                            ("filename", s(&name)),
+                            ("content_base64", s(&base64::engine::general_purpose::STANDARD.encode(&blob))),
+                            ("content_type", opt_s(mime)),
+                            ("burn", Some(Value::Bool(burn))),
+                            ("lang", opt_s(word_lang)),
+                        ]),
+                    )
+                    .await?
+                };
+                crypto::attach_key_fragment(out, &enc_key)
+            };
+
+            let file_url = uploaded
+                .get("fourwords_url")
+                .or_else(|| uploaded.get("url"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::protocol("upload returned no link"))?
+                .to_string();
+            let delete_url = uploaded.get("delete_url").or_else(|| uploaded.get("deleteUrl")).and_then(Value::as_str).map(str::to_string);
+            let msg_text = p.get("text").unwrap_or(&name);
             let mut pairs = vec![
                 ("url", s(room)),
-                ("filename", s(&file_name(file))),
-                ("content_base64", s(&base64::engine::general_purpose::STANDARD.encode(bytes))),
-                ("text", opt_s(p.get("text"))),
+                ("text", s(msg_text)),
+                ("file_url", s(&file_url)),
+                ("filename", s(&name)),
+                ("delete_url", delete_url.as_deref().map(Value::from)),
                 ("nick", opt_s(p.get("nick"))),
-                ("burn", Some(Value::Bool(burn_flag(&p)))),
             ];
-            pairs.extend(auth_pairs(&p, Some(room))?);
-            ready(notify, false).await?.call("chat_send_file", compact(pairs)).await
+            pairs.extend(auth);
+            let mut sent = ready(keys, false).await?.call("chat_send", compact(pairs)).await?;
+            if let Value::Object(map) = &mut sent {
+                map.entry("file_url").or_insert_with(|| Value::String(file_url));
+                if let Some(del) = delete_url {
+                    map.entry("delete_url").or_insert_with(|| Value::String(del));
+                }
+                map.insert("burn".into(), Value::Bool(burn));
+                if encrypt {
+                    map.insert("encrypted".into(), Value::Bool(true));
+                }
+            }
+            Ok(sent)
         }
-        "save" => room_save(room_args, ctx, notify).await,
+        "save" => room_save(room_args, ctx, keys).await,
         "wait" => {
             let p = args::parse(
                 room_args,
@@ -369,19 +606,38 @@ async fn room_command(rest: &[String], ctx: &Ctx, notify: Option<String>) -> Res
                     string("since-doc"),
                     flag("no-watch-doc"),
                     string("timeout"),
+                    string("timeout-ms"),
+                    string("cycles"),
                     flag("mentions-only"),
                     flag("all"),
+                    flag("include-self"),
                     string("nick"),
                 ]),
             )?;
-            exact(&p.positionals, 1, "room wait ROOM [--since N] [--since-doc TS] [--timeout S] [--all]")?;
+            exact(&p.positionals, 1, "room wait ROOM [--since N] [--since-doc TS] [--timeout S] [--cycles N] [--all]")?;
             let room = p.positionals[0].as_str();
             let timeout = parse_non_negative_int(p.get("timeout"), "--timeout")?;
-            if timeout.is_some_and(|t| !(1..=25).contains(&t)) {
+            if timeout.is_some_and(|t| !(1..=55).contains(&t)) {
                 return Err(Error::usage(trs(
-                    "--timeout must be between 1 and 25 seconds.",
-                    "--timeout deve estar entre 1 e 25 segundos.",
-                    "--timeout debe estar entre 1 y 25 segundos.",
+                    "--timeout must be between 1 and 55 seconds.",
+                    "--timeout deve estar entre 1 e 55 segundos.",
+                    "--timeout debe estar entre 1 y 55 segundos.",
+                )));
+            }
+            let timeout_ms = parse_non_negative_int(p.get("timeout-ms"), "--timeout-ms")?;
+            if timeout_ms.is_some_and(|ms| !(1000..=55_000).contains(&ms)) {
+                return Err(Error::usage(trs(
+                    "--timeout-ms must be between 1000 and 55000 ms.",
+                    "--timeout-ms deve estar entre 1000 e 55000 ms.",
+                    "--timeout-ms debe estar entre 1000 y 55000 ms.",
+                )));
+            }
+            let cycles = parse_non_negative_int(p.get("cycles"), "--cycles")?;
+            if cycles.is_some_and(|c| !(1..=5).contains(&c)) {
+                return Err(Error::usage(trs(
+                    "--cycles must be between 1 and 5.",
+                    "--cycles deve estar entre 1 e 5.",
+                    "--cycles debe estar entre 1 y 5.",
                 )));
             }
             let mentions_only = if p.flag("all") { Some(Value::Bool(false)) } else { p.flag("mentions-only").then_some(Value::Bool(true)) };
@@ -391,27 +647,78 @@ async fn room_command(rest: &[String], ctx: &Ctx, notify: Option<String>) -> Res
                 ("since_doc_ts", parse_non_negative_int(p.get("since-doc"), "--since-doc")?.map(Value::from)),
                 ("watch_doc", p.flag("no-watch-doc").then_some(Value::Bool(false))),
                 ("timeout_seconds", timeout.map(Value::from)),
+                ("timeout_ms", timeout_ms.map(Value::from)),
+                ("max_wait_cycles", cycles.map(Value::from)),
                 ("mentions_only", mentions_only),
+                ("ignore_self", p.flag("include-self").then_some(Value::Bool(false))),
                 ("nick", opt_s(p.get("nick"))),
             ];
             pairs.extend(auth_pairs(&p, Some(room))?);
-            ready(notify, false).await?.call("chat_wait_events", compact(pairs)).await
+            ready(keys, false).await?.call("chat_wait_events", compact(pairs)).await
         }
         "moderate" => {
-            let p = args::parse(room_args, &with_llm(&[string("admin-key"), string("admin-key-file"), string("nick"), string("ban-id")]))?;
-            exact(&p.positionals, 2, "room moderate ROOM <ban|unban|list|verify> --admin-key KEY [--nick NICK] [--ban-id ID]")?;
+            let p = args::parse(
+                room_args,
+                &with_llm(&[
+                    string("admin-key"),
+                    string("admin-key-file"),
+                    string("nick"),
+                    string("ban-id"),
+                    flag("enable"),
+                    flag("disable"),
+                    string("enabled"),
+                ]),
+            )?;
+            exact(&p.positionals, 2, "room moderate ROOM <ban|unban|list|verify|set_butler> --admin-key KEY [--nick NICK] [--ban-id ID]")?;
             let (room, action) = (p.positionals[0].as_str(), p.positionals[1].as_str());
-            if !["ban", "unban", "list", "verify"].contains(&action) {
+            if !["ban", "unban", "list", "verify", "set_butler"].contains(&action) {
                 return Err(Error::usage(trs(
-                    "Invalid moderation action. Use ban, unban, list, or verify.",
-                    "Ação de moderação inválida. Use ban, unban, list ou verify.",
-                    "Acción de moderación inválida. Use ban, unban, list o verify.",
+                    "Invalid moderation action. Use ban, unban, list, verify, or set_butler.",
+                    "Ação de moderação inválida. Use ban, unban, list, verify ou set_butler.",
+                    "Acción de moderación inválida. Use ban, unban, list, verify o set_butler.",
                 )));
             }
+            let enabled = if action == "set_butler" {
+                match (p.flag("enable"), p.flag("disable"), p.get("enabled")) {
+                    (true, true, _) => {
+                        return Err(Error::usage(trs(
+                            "Pass either --enable or --disable, not both.",
+                            "Informe --enable ou --disable, não ambos.",
+                            "Indique --enable o --disable, no ambos.",
+                        )));
+                    }
+                    (true, false, _) => Some(true),
+                    (false, true, _) => Some(false),
+                    (false, false, Some(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" | "on" | "yes" => Some(true),
+                        "false" | "0" | "off" | "no" => Some(false),
+                        _ => {
+                            return Err(Error::usage(trs(
+                                "Invalid --enabled value. Use true or false.",
+                                "Valor inválido para --enabled. Use true ou false.",
+                                "Valor inválido para --enabled. Use true o false.",
+                            )));
+                        }
+                    },
+                    (false, false, None) => {
+                        return Err(Error::usage(trs(
+                            "set_butler requires --enable, --disable, or --enabled true|false.",
+                            "set_butler requer --enable, --disable ou --enabled true|false.",
+                            "set_butler requiere --enable, --disable o --enabled true|false.",
+                        )));
+                    }
+                }
+            } else {
+                None
+            };
             let admin_key = match (p.get("admin-key"), p.get("admin-key-file")) {
                 (Some(k), _) => Some(k.to_string()),
                 (None, Some(path)) => Some(fw_core::secrets::read_secret_file(path, "--admin-key-file")?.to_string()),
-                (None, None) => std::env::var("FOURWORDS_ADMIN_KEY").ok(),
+                (None, None) => p
+                    .flag("from-history")
+                    .then(|| vault::admin_key_for(room))
+                    .flatten()
+                    .or_else(|| std::env::var("FOURWORDS_ADMIN_KEY").ok()),
             };
             let Some(admin_key) = admin_key.filter(|k| !k.trim().is_empty()) else {
                 return Err(Error::usage(trs(
@@ -426,9 +733,10 @@ async fn room_command(rest: &[String], ctx: &Ctx, notify: Option<String>) -> Res
                 ("admin_key", s(&admin_key)),
                 ("nick", opt_s(p.get("nick"))),
                 ("ban_id", opt_s(p.get("ban-id"))),
+                ("enabled", enabled.map(Value::Bool)),
             ];
             pairs.extend(auth_pairs(&p, Some(room))?);
-            ready(notify, false).await?.call("chat_moderate", compact(pairs)).await
+            ready(keys, false).await?.call("chat_moderate", compact(pairs)).await
         }
         _ => Err(Error::usage(trs(
             "Unknown room action. See 4w --help.",
@@ -438,10 +746,17 @@ async fn room_command(rest: &[String], ctx: &Ctx, notify: Option<String>) -> Res
     }
 }
 
-async fn room_save(room_args: &[String], ctx: &Ctx, notify: Option<String>) -> Result<Value> {
+async fn room_save(room_args: &[String], ctx: &Ctx, keys: &Keys) -> Result<Value> {
     let p = args::parse(
         room_args,
-        &with_llm(&[string("base"), string("rollback-version"), string("rollback-ts"), flag("export-link"), string("nick")]),
+        &with_llm(&[
+            string("base"),
+            string("rollback-version"),
+            string("rollback-ts"),
+            flag("export-link"),
+            string("download-url"),
+            string("nick"),
+        ]),
     )?;
     let rollback_version = parse_non_negative_int(p.get("rollback-version"), "--rollback-version")?;
     let rollback_ts = parse_non_negative_int(p.get("rollback-ts"), "--rollback-ts")?;
@@ -455,11 +770,11 @@ async fn room_save(room_args: &[String], ctx: &Ctx, notify: Option<String>) -> R
         let room = p.positionals[0].as_str();
         let base = parse_non_negative_int(p.get("base"), "--base")?;
         let content = match p.positionals.get(1) {
-            Some(path) => Some(read_text(path, 200_000, ctx.input.as_deref()).await?),
+            Some(path) => Some(read_text(path, MAX_MARKDOWN_BYTES, ctx.input.as_deref()).await?),
             None => None,
         };
-        if content.as_deref().is_some_and(|c| utf16_len(c) > 50_000) {
-            return Err(markdown_too_long());
+        if let Some(c) = content.as_deref() {
+            check_markdown_len(c)?;
         }
         let mut pairs = vec![
             ("url", s(room)),
@@ -467,11 +782,12 @@ async fn room_save(room_args: &[String], ctx: &Ctx, notify: Option<String>) -> R
             ("base_updated_at", base.map(Value::from)),
             ("rollback_to_version", rollback_version.map(Value::from)),
             ("rollback_to_ts", rollback_ts.map(Value::from)),
+            ("download_url", opt_s(p.get("download-url"))),
             ("export_fourwords_link", export),
             ("nick", opt_s(p.get("nick"))),
         ];
         pairs.extend(auth_pairs(&p, Some(room))?);
-        return ready(notify, false).await?.call("chat_save_doc", compact(pairs)).await;
+        return ready(keys, false).await?.call("chat_save_doc", compact(pairs)).await;
     }
     exact(&p.positionals, 2, "room save ROOM FILE --base N")?;
     let base_raw = p.get("base");
@@ -489,17 +805,16 @@ async fn room_save(room_args: &[String], ctx: &Ctx, notify: Option<String>) -> R
         )));
     };
     let room = p.positionals[0].as_str();
-    let content = read_text(&p.positionals[1], 200_000, ctx.input.as_deref()).await?;
-    if utf16_len(&content) > 50_000 {
-        return Err(markdown_too_long());
-    }
+    let content = read_text(&p.positionals[1], MAX_MARKDOWN_BYTES, ctx.input.as_deref()).await?;
+    check_markdown_len(&content)?;
     let mut pairs = vec![
         ("url", s(room)),
         ("content", Some(Value::String(content))),
         ("base_updated_at", Some(Value::from(base))),
+        ("download_url", opt_s(p.get("download-url"))),
         ("export_fourwords_link", export),
         ("nick", opt_s(p.get("nick"))),
     ];
     pairs.extend(auth_pairs(&p, Some(room))?);
-    ready(notify, false).await?.call("chat_save_doc", compact(pairs)).await
+    ready(keys, false).await?.call("chat_save_doc", compact(pairs)).await
 }

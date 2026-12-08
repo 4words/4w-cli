@@ -21,6 +21,7 @@ pub struct Applied {
 pub struct RoomState {
     pub info: RoomInfo,
     pub my_nick: String,
+    pub my_tagid: Option<String>,
     pub messages: VecDeque<Message>,
     pub participants: Vec<Participant>,
     pub doc: Doc,
@@ -35,6 +36,7 @@ impl Default for RoomState {
         Self {
             info: RoomInfo::default(),
             my_nick: String::new(),
+            my_tagid: None,
             messages: VecDeque::new(),
             participants: Vec::new(),
             doc: Doc::default(),
@@ -46,19 +48,25 @@ impl Default for RoomState {
     }
 }
 
-/// `@nick`, `@all`, `@todos`, `@everyone` (and `@llm`/`@ai` for agents) address a participant.
-pub fn mentions(text: &str, nick: &str, role: Role) -> bool {
-    if nick.is_empty() {
+/// `@nick`, `@tagid`, `@all`, `@todos`, `@everyone` (and `@llm`/`@llms`/`@ai`/`@ia` for agents) address a participant.
+pub fn mentions_with_tag(text: &str, nick: &str, tagid: Option<&str>, role: Role) -> bool {
+    if nick.is_empty() && tagid.is_none_or(str::is_empty) {
         return false;
     }
     let lower = text.to_lowercase();
-    let nick = nick.to_lowercase();
+    let nick_lower = nick.to_lowercase();
+    let tag_lower = tagid.filter(|t| !t.is_empty()).map(str::to_lowercase);
     let mut rest = lower.as_str();
     while let Some(at) = rest.find('@') {
         rest = &rest[at + 1..];
         let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_' || c == '(' || c == ')')).unwrap_or(rest.len());
         let word = &rest[..end];
-        if word == nick || word == "all" || word == "todos" || word == "everyone" {
+        if (!nick_lower.is_empty() && word == nick_lower)
+            || tag_lower.as_deref() == Some(word)
+            || word == "all"
+            || word == "todos"
+            || word == "everyone"
+        {
             return true;
         }
         if role == Role::Llm && matches!(word, "llm" | "llms" | "ai" | "ia") {
@@ -68,7 +76,16 @@ pub fn mentions(text: &str, nick: &str, role: Role) -> bool {
     false
 }
 
+/// `@nick`, `@all`, `@todos`, `@everyone` (and `@llm`/`@ai` for agents) address a participant.
+pub fn mentions(text: &str, nick: &str, role: Role) -> bool {
+    mentions_with_tag(text, nick, None, role)
+}
+
 impl RoomState {
+    pub fn my_role(&self) -> Role {
+        if self.info.role.as_deref() == Some("llm") { Role::Llm } else { Role::Human }
+    }
+
     pub fn is_mine(&self, message: &Message) -> bool {
         !self.my_nick.is_empty() && message.nick == self.my_nick
     }
@@ -78,17 +95,19 @@ impl RoomState {
         match event {
             Event::Ready(info) => {
                 self.my_nick = info.nick.clone();
+                self.my_tagid = info.tagid.clone();
                 if info.expires_at.is_some() {
                     self.expires_at = info.expires_at;
                 }
                 self.info = info;
             }
             Event::Messages { messages, mentioned_me } => {
+                let my_role = self.my_role();
                 for message in messages {
                     if message.seq <= self.last_seq && self.messages.iter().any(|m| m.seq == message.seq) {
                         continue;
                     }
-                    if !self.is_mine(&message) && mentions(&message.text, &self.my_nick, Role::Human) {
+                    if !self.is_mine(&message) && mentions_with_tag(&message.text, &self.my_nick, self.my_tagid.as_deref(), my_role) {
                         out.mentioned = true;
                     }
                     self.last_seq = self.last_seq.max(message.seq);
@@ -135,11 +154,11 @@ impl RoomState {
         out
     }
 
-    /// Participants sorted for display: humans first, then agents, each alphabetically; me first.
+    /// Participants sorted for display: me first, humans, LLM agents, native assistants (`@butler`), alphabetically.
     pub fn sorted_participants(&self) -> Vec<&Participant> {
         let mut list: Vec<&Participant> = self.participants.iter().collect();
         list.sort_by(|a, b| {
-            let rank = |p: &Participant| (p.nick != self.my_nick, p.role == Role::Llm, p.nick.to_lowercase());
+            let rank = |p: &Participant| (p.nick != self.my_nick, p.role == Role::Llm || p.native, p.native, p.nick.to_lowercase());
             rank(a).cmp(&rank(b))
         });
         list
@@ -151,7 +170,17 @@ mod tests {
     use super::*;
 
     fn msg(seq: u64, nick: &str, text: &str) -> Message {
-        Message { seq, nick: nick.into(), ts: 0, role: Role::Human, text: text.into(), file_url: None, filename: None }
+        Message {
+            seq,
+            nick: nick.into(),
+            ts: 0,
+            role: Role::Human,
+            text: text.into(),
+            file_url: None,
+            filename: None,
+            native_assistant: false,
+            mentions: vec![],
+        }
     }
 
     #[test]
@@ -173,6 +202,8 @@ mod tests {
         let p = |n: &str, r: Role| Participant {
             nick: n.into(),
             role: r,
+            tagid: None,
+            native: false,
             via: vec![],
             model: None,
             status: None,
@@ -206,5 +237,41 @@ mod tests {
         });
         assert_eq!(a.doc_changed_by.as_deref(), Some("b"));
         assert_eq!(state.doc.history.len(), 1, "live patch keeps the known history");
+    }
+
+    #[test]
+    fn mentions_match_tagid_and_llm_groups_and_sort_butler_last() {
+        let mut state = RoomState::default();
+        state.apply(Event::Ready(RoomInfo {
+            room: "r".into(),
+            nick: "(api) gemini-101".into(),
+            tagid: Some("api".into()),
+            role: Some("llm".into()),
+            ..Default::default()
+        }));
+        let m_tag = state.apply(Event::Messages { messages: vec![msg(1, "ana", "check @api please")], mentioned_me: false });
+        assert!(m_tag.mentioned);
+        let m_group = state.apply(Event::Messages { messages: vec![msg(2, "ana", "hi @llms")], mentioned_me: false });
+        assert!(m_group.mentioned);
+
+        let mk = |nick: &str, role: Role, native: bool| Participant {
+            nick: nick.into(),
+            role,
+            tagid: None,
+            native,
+            via: vec![],
+            model: None,
+            status: None,
+            status_detail: None,
+            status_since: None,
+        };
+        state.apply(Event::Presence(vec![
+            mk("butler", Role::Llm, true),
+            mk("(api) gemini-101", Role::Llm, false),
+            mk("ana", Role::Human, false),
+            mk("bia", Role::Llm, false),
+        ]));
+        let order: Vec<&str> = state.sorted_participants().into_iter().map(|p| p.nick.as_str()).collect();
+        assert_eq!(order, vec!["(api) gemini-101", "ana", "bia", "butler"]);
     }
 }

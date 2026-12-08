@@ -84,11 +84,48 @@ pub fn complete_path(typed: &str) -> Vec<String> {
     out
 }
 
-/// Sends a file to the room: inline (≤ 24 MiB, one request) or streamed upload + link message.
-pub async fn upload(client: &RoomClient, path: &str, name: &str, size: u64, burn: bool, progress: Arc<AtomicU64>) -> Result<()> {
-    if size <= MAX_INLINE_FILE {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UploadOpts {
+    pub burn: bool,
+    pub encrypt: bool,
+    pub word_lang: Option<&'static str>,
+}
+
+/// Sends a file to the room: inline (≤ 24 MiB, one request), encrypted (`4WENC1\0` + `#key=`), or streamed upload + link message.
+pub async fn upload(client: &RoomClient, path: &str, name: &str, size: u64, opts: UploadOpts, progress: Arc<AtomicU64>) -> Result<()> {
+    if opts.encrypt {
+        if size > MAX_INLINE_FILE - 64 {
+            return Err(Error::usage(fw_core::lang::trs(
+                "Encrypted room files are limited to 24 MiB.",
+                "Arquivos criptografados na sala têm limite de 24 MiB.",
+                "Los archivos cifrados en la sala tienen límite de 24 MiB.",
+            )));
+        }
+        use base64::Engine;
+        let raw = tokio::fs::read(path).await?;
+        let (blob, enc_key) = fw_core::crypto::encrypt_file(&raw)?;
+        let mut args = serde_json::Map::new();
+        args.insert("filename".into(), serde_json::json!(name));
+        args.insert("content_base64".into(), serde_json::json!(base64::engine::general_purpose::STANDARD.encode(&blob)));
+        args.insert("burn".into(), serde_json::json!(opts.burn));
+        if let Some(lang) = opts.word_lang {
+            args.insert("lang".into(), serde_json::json!(lang));
+        }
+        let uploaded = client.mcp().call("upload_file", serde_json::Value::Object(args)).await?;
+        let out = fw_core::crypto::attach_key_fragment(uploaded, &enc_key);
+        progress.store(size, Ordering::Relaxed);
+        let url = out
+            .get("fourwords_url")
+            .or_else(|| out.get("url"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Error::protocol("upload returned no link"))?;
+        let delete = out.get("delete_url").and_then(|v| v.as_str());
+        client.send_file_link(name, url, name, delete).await?;
+        return Ok(());
+    }
+    if !opts.encrypt && opts.word_lang.is_none() && size <= MAX_INLINE_FILE {
         let bytes = tokio::fs::read(path).await?;
-        client.send_file(name, &bytes, None, burn).await?;
+        client.send_file(name, &bytes, None, opts.burn).await?;
         progress.store(size, Ordering::Relaxed);
         return Ok(());
     }
@@ -100,8 +137,10 @@ pub async fn upload(client: &RoomClient, path: &str, name: &str, size: u64, burn
         }
         chunk
     });
-    let out =
-        client.mcp().upload_file_stream(name, reqwest::Body::wrap_stream(stream), Some(size), burn, "application/octet-stream").await?;
+    let out = client
+        .mcp()
+        .upload_file_stream(name, reqwest::Body::wrap_stream(stream), Some(size), opts.burn, "application/octet-stream", opts.word_lang)
+        .await?;
     let url = out
         .get("fourwords_url")
         .or_else(|| out.get("url"))

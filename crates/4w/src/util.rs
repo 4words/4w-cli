@@ -7,6 +7,10 @@ use serde_json::{Map, Value};
 
 pub const MAX_FILE: u64 = 24 * 1024 * 1024;
 pub const MAX_STREAM_FILE: u64 = 1024 * 1024 * 1024;
+pub const MAX_MARKDOWN_CHARS: usize = 200_000;
+pub const MAX_MARKDOWN_BYTES: usize = 800_000;
+pub const MAX_MESSAGE_CHARS: usize = 4_000;
+pub const MAX_MESSAGE_BYTES: usize = 16_000;
 
 /// `Usage: 4w <usage>` error.
 pub fn usage(text: &str) -> Error {
@@ -57,14 +61,18 @@ fn non_negative(flag: &str) -> Error {
 
 pub fn markdown_too_long() -> Error {
     Error::usage(trs(
-        "Markdown exceeds 50,000 UTF-16 code units.",
-        "Markdown excede 50.000 unidades UTF-16.",
-        "El Markdown supera las 50.000 unidades UTF-16.",
+        "Markdown exceeds 200,000 characters.",
+        "Markdown excede 200.000 caracteres.",
+        "El Markdown supera los 200.000 caracteres.",
     ))
 }
 
-pub fn utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
+pub fn check_markdown_len(text: &str) -> Result<()> {
+    if text.chars().count() > MAX_MARKDOWN_CHARS { Err(markdown_too_long()) } else { Ok(()) }
+}
+
+pub fn message_too_long() -> Error {
+    Error::usage(trs("Message exceeds 4,000 characters.", "A mensagem excede 4.000 caracteres.", "El mensaje supera los 4.000 caracteres."))
 }
 
 // ---- notify key -----------------------------------------------------------------------------
@@ -124,12 +132,159 @@ pub fn extract_global_notify(raw: &[String]) -> Result<(Vec<String>, Option<Stri
     Ok((out, key))
 }
 
+// ---- pro key, tagid, word-lang ----------------------------------------------------------------
+
+pub fn normalize_pro_key(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = raw else { return Ok(None) };
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    let ok = clean.len() == 37
+        && clean.strip_prefix("fwpn_").is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    if !ok {
+        return Err(Error::usage(trs(
+            "Invalid PRO key (expected fwpn_ followed by 32 hex characters).",
+            "Chave PRO inválida (esperado fwpn_ seguido de 32 caracteres hexadecimais).",
+            "Clave PRO inválida (se esperaba fwpn_ seguido de 32 caracteres hexadecimales).",
+        )));
+    }
+    Ok(Some(clean))
+}
+
+fn pro_key_required() -> Error {
+    Error::usage(trs(
+        "--pro-key requires a PRO operational key (fwpn_<32hex>).",
+        "--pro-key requer uma chave operacional PRO (fwpn_<32hex>).",
+        "--pro-key requiere una clave operativa PRO (fwpn_<32hex>).",
+    ))
+}
+
+fn pro_key_file_required() -> Error {
+    Error::usage(trs(
+        "--pro-key-file requires a path to a chmod-600 key file.",
+        "--pro-key-file requer o caminho de um arquivo de chave chmod 600.",
+        "--pro-key-file requiere la ruta de un archivo de clave chmod 600.",
+    ))
+}
+
+/// Removes global `--pro-key`, `--prokeynotify`, and `--pro-key-file` flags (before `--`).
+pub fn extract_global_pro_key(raw: &[String]) -> Result<(Vec<String>, Option<String>)> {
+    let end = raw.iter().position(|a| a == "--").unwrap_or(raw.len());
+    let mut out = Vec::new();
+    let mut key: Option<String> = None;
+    let mut i = 0;
+    while i < end {
+        let token = &raw[i];
+        if token == "--pro-key" || token == "--prokeynotify" {
+            match raw.get(i + 1) {
+                Some(v) if i + 1 < end && !v.starts_with('-') => key = normalize_pro_key(Some(v))?,
+                _ => return Err(pro_key_required()),
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(value) = token.strip_prefix("--pro-key=").or_else(|| token.strip_prefix("--prokeynotify=")) {
+            if value.is_empty() {
+                return Err(pro_key_required());
+            }
+            key = normalize_pro_key(Some(value))?;
+            i += 1;
+            continue;
+        }
+        if token == "--pro-key-file" {
+            match raw.get(i + 1) {
+                Some(path) if i + 1 < end && !path.starts_with('-') => {
+                    let raw_key = read_secret_file(path, "--pro-key-file")?;
+                    key = normalize_pro_key(Some(&raw_key))?;
+                }
+                _ => return Err(pro_key_file_required()),
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(path) = token.strip_prefix("--pro-key-file=") {
+            if path.is_empty() {
+                return Err(pro_key_file_required());
+            }
+            let raw_key = read_secret_file(path, "--pro-key-file")?;
+            key = normalize_pro_key(Some(&raw_key))?;
+            i += 1;
+            continue;
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out.extend(raw[end..].iter().cloned());
+    Ok((out, key))
+}
+
+pub fn resolve_pro_key(flag_val: Option<String>) -> Result<Option<String>> {
+    if flag_val.is_some() {
+        return Ok(flag_val);
+    }
+    if let Some(path) = std::env::var("FOURWORDS_PRO_KEY_FILE").ok().filter(|v| !v.is_empty()) {
+        let raw_key = read_secret_file(&path, "FOURWORDS_PRO_KEY_FILE")?;
+        return normalize_pro_key(Some(&raw_key));
+    }
+    let env_key = std::env::var("FOURWORDS_PRO_KEY")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("FOURWORDS_PROKEYNOTIFY").ok().filter(|v| !v.is_empty()));
+    normalize_pro_key(env_key.as_deref())
+}
+
+pub fn normalize_tagid(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = raw else { return Ok(None) };
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    if clean.len() > 10 || !clean.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(Error::usage(trs(
+            "--tagid must be 1 to 10 ASCII alphanumeric characters.",
+            "--tagid deve ter de 1 a 10 caracteres alfanuméricos ASCII.",
+            "--tagid debe tener entre 1 y 10 caracteres alfanuméricos ASCII.",
+        )));
+    }
+    Ok(Some(clean.to_string()))
+}
+
+pub fn resolve_tagid(flag_val: Option<&str>) -> Result<Option<String>> {
+    let raw = flag_val
+        .map(str::to_string)
+        .or_else(|| std::env::var("FOURWORDS_TAGID").ok().filter(|v| !v.is_empty()))
+        .or_else(|| std::env::var("FOURWORDS_LLM_TAGID").ok().filter(|v| !v.is_empty()));
+    normalize_tagid(raw.as_deref())
+}
+
+pub fn normalize_word_lang(raw: Option<&str>) -> Result<Option<&'static str>> {
+    let Some(raw) = raw else { return Ok(None) };
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    fw_core::lang::normalize(Some(clean)).map(|l| Some(l.api_code())).ok_or_else(|| {
+        Error::usage(trs(
+            format!("Invalid --word-lang '{raw}'. Use pt, en, or es."),
+            format!("--word-lang '{raw}' inválido. Use pt, en ou es."),
+            format!("--word-lang '{raw}' inválido. Use pt, en o es."),
+        ))
+    })
+}
+
+pub fn resolve_word_lang(flag_val: Option<&str>) -> Result<Option<&'static str>> {
+    let raw = flag_val.map(str::to_string).or_else(|| std::env::var("FOURWORDS_WORD_LANG").ok().filter(|v| !v.is_empty()));
+    normalize_word_lang(raw.as_deref())
+}
+
 // ---- LLM identity -----------------------------------------------------------------------------
 
 #[derive(Default, Clone)]
 pub struct LlmFlags {
     pub llm_key: Option<String>,
     pub llm_name: Option<String>,
+    pub tagid: Option<String>,
     pub key_file: Option<String>,
     pub from_history: bool,
 }
@@ -139,12 +294,13 @@ impl LlmFlags {
         Self {
             llm_key: p.get("llm-key").map(str::to_string),
             llm_name: p.get("llm-name").map(str::to_string),
+            tagid: p.get("tagid").map(str::to_string),
             key_file: p.get("key-file").map(str::to_string),
             from_history: p.flag("from-history"),
         }
     }
 
-    /// Resolves `llm_key` / `llm_name`: `--llm-key` > `--key-file` > `--from-history` >
+    /// Resolves `llm_key` / `llm_name` / `tagid`: `--llm-key` > `--key-file` > `--from-history` >
     /// `FOURWORDS_LLM_KEY_FILE` > `FOURWORDS_LLM_KEY` (same precedence as the TypeScript CLI).
     pub fn resolve(&self, room: Option<&str>) -> Result<Vec<(&'static str, Option<Value>)>> {
         let env_file = std::env::var("FOURWORDS_LLM_KEY_FILE").ok().filter(|v| !v.is_empty());
@@ -161,7 +317,8 @@ impl LlmFlags {
             env_file_or_env(env_file.as_deref())?
         };
         let name = self.llm_name.clone().or_else(|| std::env::var("FOURWORDS_LLM_NAME").ok().filter(|v| !v.is_empty()));
-        Ok(vec![("llm_key", key.map(Value::String)), ("llm_name", name.map(Value::String))])
+        let tagid = resolve_tagid(self.tagid.as_deref())?;
+        Ok(vec![("llm_key", key.map(Value::String)), ("llm_name", name.map(Value::String)), ("tagid", tagid.map(Value::String))])
     }
 }
 

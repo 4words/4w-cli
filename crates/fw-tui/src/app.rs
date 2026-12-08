@@ -6,7 +6,7 @@ use crate::i18n::{Strings, strings};
 use crate::text::fmt;
 use crate::theme::Theme;
 use fw_core::{Lang, Result};
-use fw_room::{Applied, Conn, Control, Doc, Event, Message, Participant, RoomClient, RoomState, SaveOutcome, Sent};
+use fw_room::{Applied, Conn, Control, Doc, Event, Message, Participant, Role, RoomClient, RoomState, SaveOutcome, Sent};
 use ratatui::crossterm::event::{Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
-pub const MAX_MESSAGE: usize = 2000;
-pub const MAX_DOC: usize = 50_000;
+pub const MAX_MESSAGE: usize = 4000;
+pub const MAX_DOC: usize = 200_000;
 pub const RATE_PER_MINUTE: usize = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,10 +53,12 @@ pub enum Cmd {
     FocusChat,
     FocusDoc,
     FocusPeople,
+    RegisterLlm,
+    ToggleMentions,
     Quit,
 }
 
-pub const ALL_CMDS: [Cmd; 19] = [
+pub const ALL_CMDS: [Cmd; 21] = [
     Cmd::Help,
     Cmd::Palette,
     Cmd::EditDoc,
@@ -75,6 +77,8 @@ pub const ALL_CMDS: [Cmd; 19] = [
     Cmd::FocusChat,
     Cmd::FocusDoc,
     Cmd::FocusPeople,
+    Cmd::RegisterLlm,
+    Cmd::ToggleMentions,
     Cmd::Quit,
 ];
 
@@ -199,20 +203,81 @@ pub struct UploadProgress {
 }
 
 pub enum Modal {
-    Help { scroll: usize },
-    Palette { filter: LineInput, selected: usize },
-    Share { selected: usize },
-    History { selected: usize, diff_scroll: usize },
-    Diff { title: String, lines: Vec<(char, String)>, scroll: usize },
-    Conflict { mine: String, theirs: String, theirs_ts: u64, who: String },
-    Confirm { kind: ConfirmKind, text: String },
-    FilePrompt { input: LineInput, burn: bool, error: Option<String>, completions: Vec<String>, comp_idx: usize },
-    Files { selected: usize },
-    Download { url: String, input: LineInput, burn_note: bool },
-    Moderation { person: usize, ban: usize, in_bans: bool, bans: Vec<(String, String)>, status: String },
-    Actions { index: usize, selected: usize },
-    Search { query: LineInput, selected: usize },
-    Text { title: String, body: String },
+    Help {
+        scroll: usize,
+    },
+    Palette {
+        filter: LineInput,
+        selected: usize,
+    },
+    Share {
+        selected: usize,
+    },
+    History {
+        selected: usize,
+        diff_scroll: usize,
+    },
+    Diff {
+        title: String,
+        lines: Vec<(char, String)>,
+        scroll: usize,
+    },
+    Conflict {
+        mine: String,
+        theirs: String,
+        theirs_ts: u64,
+        who: String,
+    },
+    Confirm {
+        kind: ConfirmKind,
+        text: String,
+    },
+    FilePrompt {
+        input: LineInput,
+        burn: bool,
+        encrypt: bool,
+        word_lang: Option<&'static str>,
+        error: Option<String>,
+        completions: Vec<String>,
+        comp_idx: usize,
+    },
+    Files {
+        selected: usize,
+    },
+    Download {
+        url: String,
+        input: LineInput,
+        burn_note: bool,
+    },
+    RegisterLlm {
+        key: LineInput,
+        name: LineInput,
+        tagid: LineInput,
+        focus: usize,
+        reveal: bool,
+        error: Option<String>,
+    },
+    Moderation {
+        person: usize,
+        ban: usize,
+        in_bans: bool,
+        bans: Vec<(String, String)>,
+        status: String,
+        butler_enabled: Option<bool>,
+        butler_available: Option<bool>,
+    },
+    Actions {
+        index: usize,
+        selected: usize,
+    },
+    Search {
+        query: LineInput,
+        selected: usize,
+    },
+    Text {
+        title: String,
+        body: String,
+    },
     Upload(UploadProgress),
 }
 
@@ -279,6 +344,7 @@ pub enum AppMsg {
     Downloaded { path: String, result: Result<()> },
     Mod { what: String, result: Result<Value> },
     Bans(Result<Value>),
+    RegisteredLlm { result: Result<Value>, participants: Option<Vec<Participant>> },
     Copied { result: CopyResult, what: String, text: String },
 }
 
@@ -286,16 +352,19 @@ pub enum AppMsg {
 pub struct AppConfig {
     pub owner_admin_key: Option<String>,
     pub llm_key: Option<String>,
+    pub llm_prompt: Option<String>,
     pub mouse: bool,
     /// Real runs persist language changes and apply them process-wide; tests must not touch user files.
     pub persist_settings: bool,
 }
 
 pub struct ChatCache {
-    pub key: (usize, usize, bool, Lang, usize, Option<u64>),
+    pub key: (usize, usize, bool, bool, Lang, usize, Option<u64>),
     pub lines: Vec<ratatui::text::Line<'static>>,
-    /// First line index and line count of each message (index-aligned with `state.messages`).
+    /// First line index and line count of each visible message (index-aligned with `indices`).
     pub spans: Vec<(usize, usize)>,
+    /// Indices into `state.messages` for each rendered entry in `spans`.
+    pub indices: Vec<usize>,
 }
 
 pub struct DocCache {
@@ -327,8 +396,10 @@ pub struct App {
     pub people_sel: usize,
     pub toasts: VecDeque<Toast>,
     pub reveal: bool,
+    pub mentions_only: bool,
     pub owner_admin_key: Option<String>,
     pub llm_key: Option<String>,
+    pub llm_prompt: Option<String>,
     pub pending: Vec<Pending>,
     pub send_times: VecDeque<Instant>,
     pub next_id: u64,
@@ -383,8 +454,10 @@ impl App {
             people_sel: 0,
             toasts: VecDeque::new(),
             reveal: false,
+            mentions_only: false,
             owner_admin_key: cfg.owner_admin_key,
             llm_key: cfg.llm_key,
+            llm_prompt: cfg.llm_prompt,
             pending: Vec::new(),
             send_times: VecDeque::new(),
             next_id: 1,
@@ -443,6 +516,17 @@ impl App {
         self.state.info.link.clone().unwrap_or_else(|| self.client.room().to_string())
     }
 
+    pub fn shareable_prompt(&self) -> Option<String> {
+        if let Some(prompt) = &self.llm_prompt {
+            return Some(prompt.clone());
+        }
+        let key = self.llm_key.as_ref()?;
+        let url = self.link();
+        Some(format!(
+            "Join the FourWords room {url} using MCP:\n1. Call chat_register_llm(url=\"{url}\", llm_key=\"{key}\", llm_name=\"<agent>\", tagid=\"<role>\").\n2. Immediately call chat_wait_events(url=\"{url}\", llm_key=\"{key}\", llm_name=\"<agent>\", tagid=\"<role>\", watch_doc=true, timeout_seconds=45, max_wait_cycles=2) in a continuous loop."
+        ))
+    }
+
     pub fn mask(&self, text: &str) -> String {
         if self.reveal { text.to_string() } else { fw_core::sanitize::mask_secrets(text, self.lang) }
     }
@@ -466,8 +550,23 @@ impl App {
             return (String::new(), vec![]);
         }
         let prefix = token.to_lowercase();
-        let mut names: Vec<String> =
-            self.state.participants.iter().filter(|p| p.nick != self.state.my_nick).map(|p| p.nick.clone()).collect();
+        let mut names: Vec<String> = Vec::new();
+        for p in &self.state.participants {
+            if p.nick != self.state.my_nick {
+                names.push(p.nick.clone());
+            }
+            if let Some(tag) = &p.tagid
+                && Some(tag) != self.state.my_tagid.as_ref()
+            {
+                names.push(tag.clone());
+            }
+        }
+        if self.state.participants.iter().any(|p| p.role == Role::Llm) {
+            names.push("llms".into());
+        }
+        if self.state.participants.iter().any(|p| p.native) {
+            names.push("butler".into());
+        }
         names.push("all".into());
         names.retain(|n| n.to_lowercase().starts_with(&prefix));
         names.sort();
@@ -642,6 +741,17 @@ impl App {
                 Ok(v) => self.apply_bans(&v),
                 Err(e) => self.toast(ToastKind::Err, e.to_string()),
             },
+            AppMsg::RegisteredLlm { result, participants } => match result {
+                Ok(val) => {
+                    if let Some(list) = participants {
+                        self.state.participants = list;
+                    }
+                    let nick = val.get("nick").or_else(|| val.get("llm_name")).and_then(Value::as_str).unwrap_or("agent");
+                    let who = fw_core::sanitize::clean_line(nick);
+                    self.toast(ToastKind::Ok, fmt(self.s.reg_done, &[("who", &who)]));
+                }
+                Err(e) => self.toast(ToastKind::Err, e.to_string()),
+            },
             AppMsg::Copied { result, what, text } => match result {
                 CopyResult::Tool(_) => self.toast(ToastKind::Ok, fmt(self.s.copied, &[("what", &what)])),
                 CopyResult::Osc52 => {
@@ -670,8 +780,20 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
-        if let Some(Modal::Moderation { bans, .. }) = self.modals.iter_mut().find(|m| matches!(m, Modal::Moderation { .. })) {
-            *bans = list;
+        let butler_enabled = value.get("butler_enabled").and_then(Value::as_bool);
+        let butler_available = value.get("butler_available").and_then(Value::as_bool);
+        if let Some(Modal::Moderation { bans, butler_enabled: be, butler_available: ba, .. }) =
+            self.modals.iter_mut().find(|m| matches!(m, Modal::Moderation { .. }))
+        {
+            if value.get("bans").is_some() {
+                *bans = list;
+            }
+            if let Some(v) = butler_enabled {
+                *be = Some(v);
+            }
+            if let Some(v) = butler_available {
+                *ba = Some(v);
+            }
         }
     }
 
@@ -857,6 +979,8 @@ impl App {
                     self.modals.push(Modal::FilePrompt {
                         input: LineInput::with(&arg),
                         burn: true,
+                        encrypt: false,
+                        word_lang: None,
                         error: None,
                         completions: vec![],
                         comp_idx: 0,
@@ -865,6 +989,13 @@ impl App {
             }
             "share" => self.run_cmd(Cmd::Share),
             "mod" | "moderate" => self.run_cmd(Cmd::Moderation),
+            "register" | "register-llm" => self.run_cmd(Cmd::RegisterLlm),
+            "mentions" => self.run_cmd(Cmd::ToggleMentions),
+            "butler" => match arg.to_ascii_lowercase().as_str() {
+                "on" | "enable" | "true" | "1" => self.set_butler(true),
+                "off" | "disable" | "false" | "0" => self.set_butler(false),
+                _ => self.run_cmd(Cmd::Moderation),
+            },
             "nick" => self.run_cmd(Cmd::RollNick),
             "copy" => self.run_cmd(Cmd::CopyLink),
             "search" => self.modals.push(Modal::Search { query: LineInput::with(&arg), selected: 0 }),
@@ -901,6 +1032,8 @@ impl App {
             Cmd::SendFile => self.modals.push(Modal::FilePrompt {
                 input: LineInput::default(),
                 burn: true,
+                encrypt: false,
+                word_lang: None,
                 error: None,
                 completions: vec![],
                 comp_idx: 0,
@@ -908,7 +1041,15 @@ impl App {
             Cmd::Files => self.modals.push(Modal::Files { selected: 0 }),
             Cmd::Share => self.modals.push(Modal::Share { selected: 0 }),
             Cmd::Moderation => {
-                self.modals.push(Modal::Moderation { person: 0, ban: 0, in_bans: false, bans: vec![], status: String::new() });
+                self.modals.push(Modal::Moderation {
+                    person: 0,
+                    ban: 0,
+                    in_bans: false,
+                    bans: vec![],
+                    status: String::new(),
+                    butler_enabled: None,
+                    butler_available: None,
+                });
                 if self.is_owner() {
                     self.refresh_bans();
                 }
@@ -952,7 +1093,7 @@ impl App {
             Cmd::FocusChat => {
                 self.focus = Pane::Chat;
                 self.tab = Tab::Chat;
-                self.chat_sel = self.chat_sel.or(self.state.messages.len().checked_sub(1));
+                self.chat_sel = self.chat_sel.or_else(|| self.visible_message_indices().last().copied());
             }
             Cmd::FocusDoc => {
                 self.focus = Pane::Doc;
@@ -961,6 +1102,23 @@ impl App {
             Cmd::FocusPeople => {
                 self.focus = Pane::People;
                 self.tab = Tab::People;
+            }
+            Cmd::RegisterLlm => {
+                self.modals.push(Modal::RegisterLlm {
+                    key: LineInput::with(self.llm_key.as_deref().unwrap_or("")),
+                    name: LineInput::default(),
+                    tagid: LineInput::default(),
+                    focus: 0,
+                    reveal: false,
+                    error: None,
+                });
+            }
+            Cmd::ToggleMentions => {
+                self.mentions_only = !self.mentions_only;
+                self.chat_cache = None;
+                self.chat_sel = None;
+                self.chat_scroll = 0;
+                self.toast(ToastKind::Info, if self.mentions_only { self.s.mentions_on } else { self.s.mentions_off });
             }
             Cmd::Quit => {
                 if let Mode::Editor(e) = &self.mode
@@ -1039,6 +1197,14 @@ impl App {
         match self.modals.last_mut() {
             Some(Modal::Palette { filter, .. }) => filter.insert_str(&text),
             Some(Modal::FilePrompt { input, .. }) | Some(Modal::Download { input, .. }) => input.insert_str(text.trim()),
+            Some(Modal::RegisterLlm { key: k, name, tagid, focus, .. }) => {
+                let target = match *focus {
+                    0 => k,
+                    1 => name,
+                    _ => tagid,
+                };
+                target.insert_str(text.trim());
+            }
             Some(Modal::Search { query, .. }) => query.insert_str(&text),
             Some(_) => {}
             None => match &mut self.mode {
@@ -1215,15 +1381,30 @@ impl App {
         }
     }
 
+    pub fn visible_message_indices(&self) -> Vec<usize> {
+        if !self.mentions_only {
+            return (0..self.state.messages.len()).collect();
+        }
+        self.state
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                !self.my_message(m)
+                    && fw_room::mentions_with_tag(&m.text, &self.state.my_nick, self.state.my_tagid.as_deref(), self.state.my_role())
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     fn chat_key(&mut self, key: KeyEvent) {
-        let total = self.state.messages.len();
         match key.code {
             KeyCode::Esc => self.unfocus(),
             KeyCode::Tab => self.cycle_focus(true),
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
             KeyCode::Home | KeyCode::Char('g') => {
-                self.chat_sel = (total > 0).then_some(0);
+                self.chat_sel = self.visible_message_indices().first().copied();
                 self.scroll_to_selection();
             }
             KeyCode::End | KeyCode::Char('G') => self.run_cmd(Cmd::JumpEnd),
@@ -1246,20 +1427,21 @@ impl App {
     }
 
     fn move_selection(&mut self, delta: isize) {
-        let total = self.state.messages.len();
-        if total == 0 {
+        let visible = self.visible_message_indices();
+        if visible.is_empty() {
             return;
         }
-        let current = self.chat_sel.unwrap_or(total - 1) as isize;
-        let next = (current + delta).clamp(0, total as isize - 1) as usize;
-        self.chat_sel = Some(next);
+        let pos = self.chat_sel.and_then(|sel| visible.iter().position(|&i| i == sel)).unwrap_or(visible.len() - 1) as isize;
+        let next = (pos + delta).clamp(0, visible.len() as isize - 1) as usize;
+        self.chat_sel = Some(visible[next]);
         self.scroll_to_selection();
     }
 
     /// Scrolls so the selected message is visible.
     pub fn scroll_to_selection(&mut self) {
         let (Some(index), Some(cache)) = (self.chat_sel, self.chat_cache.as_ref()) else { return };
-        let Some(&(start, len)) = cache.spans.get(index) else { return };
+        let Some(pos) = cache.indices.iter().position(|&i| i == index) else { return };
+        let Some(&(start, len)) = cache.spans.get(pos) else { return };
         let total = cache.lines.len();
         let height = self.rects.chat.height.saturating_sub(2) as usize;
         let from_bottom_end = total.saturating_sub(start + len);
@@ -1398,7 +1580,9 @@ impl App {
                         let pad = height.saturating_sub(shown);
                         if row >= pad {
                             let line = first + (row - pad);
-                            if let Some(index) = cache.spans.iter().position(|&(s, l)| line >= s && line < s + l) {
+                            if let Some(pos) = cache.spans.iter().position(|&(s, l)| line >= s && line < s + l)
+                                && let Some(&index) = cache.indices.get(pos)
+                            {
                                 self.chat_sel = Some(index);
                             }
                         }
@@ -1535,13 +1719,14 @@ impl App {
             Modal::Share { selected } => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => self.close_modal(),
                 KeyCode::Up => *selected = selected.saturating_sub(1),
-                KeyCode::Down => *selected = (*selected + 1).min(2),
+                KeyCode::Down => *selected = (*selected + 1).min(3),
                 KeyCode::Char('r') if ctrl => self.run_cmd(Cmd::ToggleReveal),
                 KeyCode::Char('y') | KeyCode::Enter => {
                     let sel = *selected;
                     let (what, text) = match sel {
                         0 => ("link", Some(self.link())),
                         1 => ("llm_key", self.llm_key.clone()),
+                        2 => ("llm_prompt", self.shareable_prompt()),
                         _ => ("admin_key", self.owner_admin_key.clone()),
                     };
                     if let Some(text) = text {
@@ -1659,9 +1844,11 @@ impl App {
                     _ => {}
                 }
             }
-            Modal::FilePrompt { input, burn, error, completions, comp_idx } => match key.code {
+            Modal::FilePrompt { input, burn, encrypt, word_lang, error, completions, comp_idx } => match key.code {
                 KeyCode::Esc => self.close_modal(),
                 KeyCode::Char('b') if ctrl => *burn = !*burn,
+                KeyCode::Char('e') if ctrl => *encrypt = !*encrypt,
+                KeyCode::Char('w') if ctrl => *word_lang = next_word_lang(*word_lang),
                 KeyCode::Tab => {
                     if completions.is_empty() {
                         *completions = crate::util::complete_path(&input.text);
@@ -1675,11 +1862,11 @@ impl App {
                 }
                 KeyCode::Enter => {
                     let path = crate::util::expand_home(input.text.trim());
-                    let burn_flag = *burn;
+                    let opts = crate::util::UploadOpts { burn: *burn, encrypt: *encrypt, word_lang: *word_lang };
                     match std::fs::metadata(&path) {
                         Ok(meta) if meta.is_file() => {
                             self.close_modal();
-                            self.start_upload(path, meta.len(), burn_flag);
+                            self.start_upload(path, meta.len(), opts);
                         }
                         _ => *error = Some(self.s.file_missing.to_string()),
                     }
@@ -1744,6 +1931,7 @@ impl App {
                 }
                 KeyCode::Char('r') => self.refresh_bans(),
                 KeyCode::Char('v') => self.moderate("verify", None, None),
+                KeyCode::Char('t') | KeyCode::Char('T') => self.toggle_butler(),
                 KeyCode::Char('b') => {
                     let target = self.state.sorted_participants().get(*person_index(&self.modals)).map(|p| p.nick.clone());
                     if let Some(nick) = target
@@ -1799,6 +1987,10 @@ impl App {
                     let results = self.search_results(&q);
                     self.close_modal();
                     if let Some(index) = results.get(sel.min(results.len().saturating_sub(1))).copied() {
+                        if self.mentions_only && !self.visible_message_indices().contains(&index) {
+                            self.mentions_only = false;
+                            self.chat_cache = None;
+                        }
                         self.chat_sel = Some(index);
                         self.focus = Pane::Chat;
                         self.scroll_to_selection();
@@ -1807,6 +1999,35 @@ impl App {
                 _ => {
                     if query.key(&key) {
                         *selected = 0;
+                    }
+                }
+            },
+            Modal::RegisterLlm { key: k, name, tagid, focus, reveal, error } => match key.code {
+                KeyCode::Esc => self.close_modal(),
+                KeyCode::Char('v') if ctrl => *reveal = !*reveal,
+                KeyCode::Tab | KeyCode::Down => *focus = (*focus + 1) % 3,
+                KeyCode::BackTab | KeyCode::Up => *focus = (*focus + 2) % 3,
+                KeyCode::Enter => {
+                    let key_val = k.text.trim().to_string();
+                    let name_val = name.text.trim().to_string();
+                    let tag_val = tagid.text.trim().to_string();
+                    if key_val.is_empty() {
+                        *error = Some(self.s.reg_need_key.to_string());
+                    } else if !tag_val.is_empty() && !valid_tagid(&tag_val) {
+                        *error = Some(self.s.bad_tagid.to_string());
+                    } else {
+                        self.close_modal();
+                        self.start_register_llm(key_val, name_val, tag_val);
+                    }
+                }
+                _ => {
+                    let target = match *focus {
+                        0 => k,
+                        1 => name,
+                        _ => tagid,
+                    };
+                    if target.key(&key) {
+                        *error = None;
                     }
                 }
             },
@@ -1853,15 +2074,49 @@ impl App {
         });
     }
 
-    fn start_upload(&mut self, path: String, size: u64, burn: bool) {
+    fn toggle_butler(&mut self) {
+        let current = self.modals.iter().find_map(|m| match m {
+            Modal::Moderation { butler_enabled, .. } => *butler_enabled,
+            _ => None,
+        });
+        let next = !current.unwrap_or(self.state.participants.iter().any(|p| p.native));
+        self.set_butler(next);
+    }
+
+    fn set_butler(&mut self, enabled: bool) {
+        let Some(key) = self.owner_admin_key.clone() else {
+            self.toast(ToastKind::Warn, self.s.mod_need_key);
+            return;
+        };
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let what = if enabled { "butler on" } else { "butler off" }.to_string();
+            let result = client.set_butler(&key, enabled).await;
+            let _ = tx.send(AppMsg::Mod { what, result });
+        });
+    }
+
+    fn start_upload(&mut self, path: String, size: u64, opts: crate::util::UploadOpts) {
         let name = crate::util::file_name_from_url(&path);
         let sent = Arc::new(AtomicU64::new(0));
         self.modals.push(Modal::Upload(UploadProgress { name: name.clone(), total: size, sent: sent.clone() }));
         let client = self.client.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let result = crate::util::upload(&client, &path, &name, size, burn, sent).await;
+            let result = crate::util::upload(&client, &path, &name, size, opts, sent).await;
             let _ = tx.send(AppMsg::FileDone { name, result });
+        });
+    }
+
+    fn start_register_llm(&mut self, key: String, name: String, tagid: String) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result =
+                client.register_llm(&key, (!name.is_empty()).then_some(name.as_str()), (!tagid.is_empty()).then_some(tagid.as_str())).await;
+            let participants = if result.is_ok() { client.participants().await.ok() } else { None };
+            let _ = tx.send(AppMsg::RegisteredLlm { result, participants });
         });
     }
 
@@ -1923,4 +2178,17 @@ pub fn style_editor(ta: &mut TextArea<'static>, th: &Theme) {
     ta.set_cursor_line_style(Style::default());
     ta.set_line_number_style(th.dim);
     ta.set_tab_length(2);
+}
+
+fn next_word_lang(current: Option<&'static str>) -> Option<&'static str> {
+    match current {
+        None => Some("en"),
+        Some("en") => Some("pt"),
+        Some("pt") => Some("es"),
+        Some(_) => None,
+    }
+}
+
+fn valid_tagid(raw: &str) -> bool {
+    (1..=10).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_alphanumeric())
 }

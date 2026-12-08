@@ -18,7 +18,7 @@ use serde_json::Value;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
@@ -28,7 +28,14 @@ pub type Exec = Arc<dyn Fn(Vec<String>, Option<String>) -> Pin<Box<dyn Future<Ou
 #[derive(Debug, Clone, PartialEq)]
 pub enum HubOutcome {
     Quit,
-    OpenRoom { room: String, admin_key: Option<String> },
+    OpenRoom {
+        room: String,
+        admin_key: Option<String>,
+        nick: Option<String>,
+        llm_key: Option<String>,
+        llm_name: Option<String>,
+        tagid: Option<String>,
+    },
 }
 
 struct HubStrings {
@@ -46,18 +53,27 @@ struct HubStrings {
     vault: (&'static str, &'static str),
     mcp: (&'static str, &'static str),
     doctor: (&'static str, &'static str),
+    keys: (&'static str, &'static str),
     update: (&'static str, &'static str),
     language: (&'static str, &'static str),
     quit: (&'static str, &'static str),
     nav: &'static str,
     form_nav: &'static str,
+    form_nav_secret: &'static str,
     result_nav: &'static str,
     details: &'static str,
     menu: &'static str,
     f_markdown: &'static str,
     f_message: &'static str,
     f_agent: &'static str,
+    f_tagid: &'static str,
+    f_word_lang: &'static str,
     f_room: &'static str,
+    f_nick: &'static str,
+    f_admin_key: &'static str,
+    f_llm_key: &'static str,
+    f_pro_key: &'static str,
+    f_notify_key: &'static str,
     f_text: &'static str,
     f_file: &'static str,
     f_burn: &'static str,
@@ -89,9 +105,19 @@ struct HubStrings {
     vault_erased: &'static str,
     mcp_tools: &'static str,
     mcp_empty: &'static str,
+    mcp_tab_tools: &'static str,
+    mcp_tab_prompts: &'static str,
+    mcp_tab_resources: &'static str,
+    mcp_hint: &'static str,
+    mcp_discover: &'static str,
+    mcp_template_label: &'static str,
     owner: &'static str,
     ago: &'static str,
     resize: &'static str,
+    keys_saved: &'static str,
+    bad_tagid: &'static str,
+    bad_pro_key: &'static str,
+    bad_notify_key: &'static str,
 }
 
 static EN: HubStrings = HubStrings {
@@ -109,18 +135,27 @@ static EN: HubStrings = HubStrings {
     vault: ("Local vault (24 h)", "Credentials and links you created recently. Secrets stay hidden until you reveal them."),
     mcp: ("MCP explorer", "Browse the tools of the FourWords MCP server and call them with JSON."),
     doctor: ("Connection check", "Test the connection to FourWords and count the available tools."),
+    keys: ("Session keys", "Set optional operational PRO key (fwpn_...) and Web Push notify_key for this session."),
     update: ("Update / Remove", "Update 4w in place (signature verified), or remove the CLI and all its data from this computer."),
     language: ("Language", "Switch the interface language (English, Português, Español)."),
     quit: ("Quit", "Close 4w."),
     nav: "↑↓ Navigate   Enter Open   L Language   ? Help   Esc Quit",
     form_nav: "Tab Fields   Ctrl+S Send   Space Toggle   Esc Back",
+    form_nav_secret: "Tab Fields   Ctrl+V Reveal   Ctrl+S Send   Esc Back",
     result_nav: "↑↓ Scroll   V Credentials   Y Copy link   D Destroy   Esc Back",
     details: "Details",
     menu: "Menu",
     f_markdown: "Initial document (Markdown)",
     f_message: "Opening message",
     f_agent: "Agent name",
+    f_tagid: "Agent tagid (1-10 chars)",
+    f_word_lang: "Link/doc language (pt|en|es)",
     f_room: "Room link or code",
+    f_nick: "Nickname",
+    f_admin_key: "Admin key (fwadm_...)",
+    f_llm_key: "Agent key (fwllm_...)",
+    f_pro_key: "Operational PRO key (fwpn_32hex)",
+    f_notify_key: "Web Push notify key (32hex MD5)",
     f_text: "Text or Markdown",
     f_file: "File path",
     f_burn: "Burn after reading",
@@ -150,11 +185,21 @@ static EN: HubStrings = HubStrings {
     maint_update: "Update 4w",
     maint_remove: "Remove 4w and all data",
     vault_erased: "Vault erased.",
-    mcp_tools: "MCP tools ({n})",
-    mcp_empty: "No tools returned.",
+    mcp_tools: "MCP explorer · {n} items",
+    mcp_empty: "No items returned.",
+    mcp_tab_tools: "Tools",
+    mcp_tab_prompts: "Prompts",
+    mcp_tab_resources: "Resources",
+    mcp_hint: "↑↓ Select  ←→/Tab Section  Enter Run/Read  D Discover  Esc Back",
+    mcp_discover: "MCP server discovery",
+    mcp_template_label: "Template",
     owner: "owner",
     ago: "{t} ago",
     resize: "4w · enlarge the window",
+    keys_saved: "Session keys updated.",
+    bad_tagid: "tagid must be 1 to 10 ASCII letters or digits",
+    bad_pro_key: "Invalid PRO key: use fwpn_ followed by 32 hex chars",
+    bad_notify_key: "Invalid notify key: use 32 hex chars (MD5)",
 };
 
 static PT: HubStrings = HubStrings {
@@ -175,18 +220,27 @@ static PT: HubStrings = HubStrings {
     vault: ("Cofre local (24 h)", "Credenciais e links criados recentemente. Segredos ficam ocultos até você revelar."),
     mcp: ("Explorador MCP", "Veja as ferramentas do servidor MCP do FourWords e chame-as com JSON."),
     doctor: ("Teste de conexão", "Teste a conexão com o FourWords e conte as ferramentas disponíveis."),
+    keys: ("Chaves da sessão", "Defina a chave operacional PRO (fwpn_...) e a notify_key de Web Push desta sessão."),
     update: ("Atualizar / Remover", "Atualize o 4w no lugar (assinatura verificada) ou remova o CLI e todos os dados deste computador."),
     language: ("Idioma", "Troque o idioma da interface (English, Português, Español)."),
     quit: ("Sair", "Fechar o 4w."),
     nav: "↑↓ Navegar   Enter Abrir   L Idioma   ? Ajuda   Esc Sair",
     form_nav: "Tab Campos   Ctrl+S Enviar   Espaço Alternar   Esc Voltar",
+    form_nav_secret: "Tab Campos   Ctrl+V Revelar   Ctrl+S Enviar   Esc Voltar",
     result_nav: "↑↓ Rolar   V Credenciais   Y Copiar link   D Destruir   Esc Voltar",
     details: "Detalhes",
     menu: "Menu",
     f_markdown: "Documento inicial (Markdown)",
     f_message: "Mensagem de abertura",
     f_agent: "Nome do agente",
+    f_tagid: "Tagid do agente (1-10 chars)",
+    f_word_lang: "Idioma do link/doc (pt|en|es)",
     f_room: "Link ou código da sala",
+    f_nick: "Apelido",
+    f_admin_key: "Chave de admin (fwadm_...)",
+    f_llm_key: "Chave do agente (fwllm_...)",
+    f_pro_key: "Chave PRO operacional (fwpn_32hex)",
+    f_notify_key: "Chave Web Push notify (32hex MD5)",
     f_text: "Texto ou Markdown",
     f_file: "Caminho do arquivo",
     f_burn: "Apagar após a leitura",
@@ -216,11 +270,21 @@ static PT: HubStrings = HubStrings {
     maint_update: "Atualizar o 4w",
     maint_remove: "Remover o 4w e todos os dados",
     vault_erased: "Cofre apagado.",
-    mcp_tools: "Ferramentas MCP ({n})",
-    mcp_empty: "Nenhuma ferramenta retornada.",
+    mcp_tools: "Explorador MCP · {n} itens",
+    mcp_empty: "Nenhum item retornado.",
+    mcp_tab_tools: "Ferramentas",
+    mcp_tab_prompts: "Prompts",
+    mcp_tab_resources: "Recursos",
+    mcp_hint: "↑↓ Selecionar  ←→/Tab Aba  Enter Executar/Ler  D Descobrir  Esc Voltar",
+    mcp_discover: "Descoberta do servidor MCP",
+    mcp_template_label: "Template",
     owner: "dono",
     ago: "há {t}",
     resize: "4w · amplie a janela",
+    keys_saved: "Chaves da sessão atualizadas.",
+    bad_tagid: "tagid deve ter 1 a 10 letras ou dígitos ASCII",
+    bad_pro_key: "Chave PRO inválida: use fwpn_ seguido de 32 chars hex",
+    bad_notify_key: "Notify key inválida: use 32 chars hex (MD5)",
 };
 
 static ES: HubStrings = HubStrings {
@@ -241,18 +305,27 @@ static ES: HubStrings = HubStrings {
     vault: ("Bóveda local (24 h)", "Credenciales y enlaces creados recientemente. Los secretos quedan ocultos hasta que los revele."),
     mcp: ("Explorador MCP", "Explore las herramientas del servidor MCP de FourWords y llámelas con JSON."),
     doctor: ("Prueba de conexión", "Pruebe la conexión con FourWords y cuente las herramientas disponibles."),
+    keys: ("Claves de sesión", "Configure la clave operativa PRO (fwpn_...) y notify_key de Web Push para esta sesión."),
     update: ("Actualizar / Eliminar", "Actualice 4w en su lugar (firma verificada) o elimine la CLI y todos sus datos de este equipo."),
     language: ("Idioma", "Cambie el idioma de la interfaz (English, Português, Español)."),
     quit: ("Salir", "Cerrar 4w."),
     nav: "↑↓ Navegar   Enter Abrir   L Idioma   ? Ayuda   Esc Salir",
     form_nav: "Tab Campos   Ctrl+S Enviar   Espacio Alternar   Esc Volver",
+    form_nav_secret: "Tab Campos   Ctrl+V Revelar   Ctrl+S Enviar   Esc Volver",
     result_nav: "↑↓ Desplazar   V Credenciales   Y Copiar enlace   D Destruir   Esc Volver",
     details: "Detalles",
     menu: "Menú",
     f_markdown: "Documento inicial (Markdown)",
     f_message: "Mensaje de apertura",
     f_agent: "Nombre del agente",
+    f_tagid: "Tagid del agente (1-10 chars)",
+    f_word_lang: "Idioma del enlace/doc (pt|en|es)",
     f_room: "Enlace o código de la sala",
+    f_nick: "Apodo",
+    f_admin_key: "Clave de admin (fwadm_...)",
+    f_llm_key: "Clave del agente (fwllm_...)",
+    f_pro_key: "Clave PRO operativa (fwpn_32hex)",
+    f_notify_key: "Clave Web Push notify (32hex MD5)",
     f_text: "Texto o Markdown",
     f_file: "Ruta del archivo",
     f_burn: "Borrar tras la lectura",
@@ -282,11 +355,21 @@ static ES: HubStrings = HubStrings {
     maint_update: "Actualizar 4w",
     maint_remove: "Eliminar 4w y todos los datos",
     vault_erased: "Bóveda borrada.",
-    mcp_tools: "Herramientas MCP ({n})",
-    mcp_empty: "No se devolvieron herramientas.",
+    mcp_tools: "Explorador MCP · {n} elementos",
+    mcp_empty: "No se devolvieron elementos.",
+    mcp_tab_tools: "Herramientas",
+    mcp_tab_prompts: "Prompts",
+    mcp_tab_resources: "Recursos",
+    mcp_hint: "↑↓ Elegir  ←→/Tab Sección  Enter Ejecutar/Leer  D Descubrir  Esc Volver",
+    mcp_discover: "Descubrimiento del servidor MCP",
+    mcp_template_label: "Plantilla",
     owner: "dueño",
     ago: "hace {t}",
     resize: "4w · amplíe la ventana",
+    keys_saved: "Claves de sesión actualizadas.",
+    bad_tagid: "tagid debe tener de 1 a 10 letras o dígitos ASCII",
+    bad_pro_key: "Clave PRO inválida: use fwpn_ seguido de 32 chars hex",
+    bad_notify_key: "Notify key inválida: use 32 chars hex (MD5)",
 };
 
 fn hs(lang: Lang) -> &'static HubStrings {
@@ -308,6 +391,7 @@ enum Act {
     Vault,
     Mcp,
     Doctor,
+    Keys,
     Update,
     Language,
     Quit,
@@ -317,7 +401,7 @@ enum Act {
 enum Item {
     Section(&'static str),
     Act(Act),
-    Recent(vault::HistoryEntry),
+    Recent(Box<vault::HistoryEntry>),
 }
 
 enum Kind {
@@ -332,9 +416,63 @@ struct Field {
     hint: String,
     kind: Kind,
     required: bool,
+    secret: bool,
     line: crate::app::LineInput,
     area: TextArea<'static>,
     on: bool,
+}
+
+impl Field {
+    fn secret(mut self) -> Self {
+        self.secret = true;
+        self
+    }
+
+    fn with_text(mut self, text: &str) -> Self {
+        self.line = crate::app::LineInput::with(text);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpTab {
+    Tools,
+    Prompts,
+    Resources,
+}
+
+impl McpTab {
+    fn next(self) -> Self {
+        match self {
+            McpTab::Tools => McpTab::Prompts,
+            McpTab::Prompts => McpTab::Resources,
+            McpTab::Resources => McpTab::Tools,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            McpTab::Tools => McpTab::Resources,
+            McpTab::Prompts => McpTab::Tools,
+            McpTab::Resources => McpTab::Prompts,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpCallKind {
+    Tool,
+    Prompt,
+    ResourceTemplate,
+}
+
+#[derive(Clone)]
+struct McpState {
+    tab: McpTab,
+    tools: Vec<Value>,
+    prompts: Vec<Value>,
+    resources: Vec<Value>,
+    selected: usize,
 }
 
 struct Form {
@@ -342,8 +480,10 @@ struct Form {
     title: String,
     fields: Vec<Field>,
     focus: usize,
+    reveal: bool,
     error: Option<String>,
     tool: Option<String>,
+    mcp_kind: Option<McpCallKind>,
 }
 
 struct Viewer {
@@ -360,7 +500,7 @@ enum Screen {
     Form(Form),
     Busy(String),
     Viewer(Viewer),
-    Mcp { tools: Vec<Value>, selected: usize },
+    Mcp(McpState),
     Confirm { what: Danger, back: Box<Viewer> },
     Maint { selected: usize },
 }
@@ -374,7 +514,7 @@ enum Danger {
 
 enum Msg {
     Done { title: String, outcome: Result<Value>, act: Act },
-    Tools(Result<Value>),
+    McpSurface { tools: Result<Value>, prompts: Result<Value> },
     Copied(CopyResult, String),
 }
 
@@ -392,6 +532,8 @@ struct Hub {
     raw_out: Vec<String>,
     /// Which action produced the open viewer (the vault viewer offers "destroy vault").
     viewer_act: Option<Act>,
+    mcp_cache: Option<McpState>,
+    busy_back_to_mcp: bool,
     /// 4w was removed: leave the hub as soon as the result is dismissed.
     uninstalled: bool,
 }
@@ -400,7 +542,7 @@ fn field(id: &'static str, label: &str, hint: &str, kind: Kind, required: bool, 
     let mut area = TextArea::default();
     area.set_wrap_mode(WrapMode::WordOrGlyph);
     area.set_cursor_line_style(Style::default());
-    Field { id, label: label.into(), hint: hint.into(), kind, required, line: Default::default(), area, on: initial_on }
+    Field { id, label: label.into(), hint: hint.into(), kind, required, secret: false, line: Default::default(), area, on: initial_on }
 }
 
 fn empty_viewer(title: String) -> Viewer {
@@ -428,7 +570,7 @@ impl Hub {
         let s = self.s();
         let mut items = vec![Item::Section(s.sec_rooms), Item::Act(Act::NewRoom), Item::Act(Act::OpenRoom)];
         for entry in vault::recent_rooms().into_iter().take(5) {
-            items.push(Item::Recent(entry));
+            items.push(Item::Recent(Box::new(entry)));
         }
         items.extend([
             Item::Section(s.sec_share),
@@ -440,6 +582,7 @@ impl Hub {
             Item::Act(Act::Vault),
             Item::Act(Act::Mcp),
             Item::Act(Act::Doctor),
+            Item::Act(Act::Keys),
             Item::Act(Act::Update),
             Item::Act(Act::Language),
             Item::Act(Act::Quit),
@@ -462,6 +605,7 @@ impl Hub {
             Act::Vault => s.vault,
             Act::Mcp => s.mcp,
             Act::Doctor => s.doctor,
+            Act::Keys => s.keys,
             Act::Update => s.update,
             Act::Language => s.language,
             Act::Quit => s.quit,
@@ -494,18 +638,37 @@ impl Hub {
                 field("markdown", s.f_markdown, opt, Kind::Multi, false, false),
                 field("message", s.f_message, opt, Kind::Line, false, false),
                 field("llm_name", s.f_agent, opt, Kind::Line, false, false),
+                field("tagid", s.f_tagid, opt, Kind::Line, false, false),
+                field("word_lang", s.f_word_lang, opt, Kind::Line, false, false),
             ],
-            Act::OpenRoom => vec![field("room", s.f_room, "lua-gato-sol-rio-123456789", Kind::Line, true, false)],
+            Act::OpenRoom => vec![
+                field("room", s.f_room, "lua-gato-sol-rio-123456789", Kind::Line, true, false),
+                field("nick", s.f_nick, opt, Kind::Line, false, false),
+                field("admin_key", s.f_admin_key, opt, Kind::Line, false, false).secret(),
+                field("llm_key", s.f_llm_key, opt, Kind::Line, false, false).secret(),
+                field("llm_name", s.f_agent, opt, Kind::Line, false, false),
+                field("tagid", s.f_tagid, opt, Kind::Line, false, false),
+            ],
+            Act::Keys => {
+                let pro_current = current_session_pro_key().unwrap_or_default();
+                let notify_current = current_session_notify_key().unwrap_or_default();
+                vec![
+                    field("pro_key", s.f_pro_key, opt, Kind::Line, false, false).secret().with_text(&pro_current),
+                    field("notify_key", s.f_notify_key, opt, Kind::Line, false, false).secret().with_text(&notify_current),
+                ]
+            }
             Act::PublishText => vec![
                 field("text", s.f_text, "", Kind::Multi, true, false),
                 field("burn", s.f_burn, "", Kind::Toggle, false, true),
                 field("encrypt", s.f_encrypt, "", Kind::Toggle, false, false),
+                field("word_lang", s.f_word_lang, opt, Kind::Line, false, false),
             ],
             Act::PublishFile => vec![
                 field("file", s.f_file, "~/report.pdf", Kind::Line, true, false),
                 field("burn", s.f_burn, "", Kind::Toggle, false, true),
                 field("stream", s.f_stream, "", Kind::Toggle, false, false),
                 field("encrypt", s.f_encrypt, "", Kind::Toggle, false, false),
+                field("word_lang", s.f_word_lang, opt, Kind::Line, false, false),
             ],
             Act::Fetch => vec![
                 field("target", s.f_target, "lua-gato-sol-rio-123456789#key=…", Kind::Line, true, false),
@@ -518,7 +681,8 @@ impl Hub {
             }
             _ => vec![],
         };
-        self.screen = Screen::Form(Form { act, title: title.into(), fields, focus: 0, error: None, tool: None });
+        self.screen =
+            Screen::Form(Form { act, title: title.into(), fields, focus: 0, reveal: false, error: None, tool: None, mcp_kind: None });
     }
 
     fn activate(&mut self) {
@@ -539,7 +703,16 @@ impl Hub {
                     let exec = self.exec.clone();
                     let tx = self.tx.clone();
                     tokio::spawn(async move {
-                        let _ = tx.send(Msg::Tools(exec(vec!["mcp".into(), "list".into()], None).await));
+                        let (tools, prompts, res_out) = tokio::join!(
+                            exec(vec!["mcp".into(), "list".into()], None),
+                            exec(vec!["mcp".into(), "prompts".into()], None),
+                            exec(vec!["mcp".into(), "resources".into()], None),
+                        );
+                        let merged = serde_json::json!({
+                            "prompts": prompts.ok(),
+                            "resources": res_out.ok(),
+                        });
+                        let _ = tx.send(Msg::McpSurface { tools, prompts: Ok(merged) });
                     });
                 }
                 other => self.open_form(other),
@@ -547,7 +720,7 @@ impl Hub {
             Some(Item::Recent(entry)) => {
                 let room = entry.link().unwrap_or_default().to_string();
                 let admin_key = entry.admin_key.clone().or_else(|| vault::admin_key_for(&room));
-                self.quit = Some(HubOutcome::OpenRoom { room, admin_key });
+                self.quit = Some(HubOutcome::OpenRoom { room, admin_key, nick: None, llm_key: None, llm_name: None, tagid: None });
             }
             _ => {}
         }
@@ -555,6 +728,7 @@ impl Hub {
 
     fn run(&mut self, act: Act, args: Vec<String>, input: Option<String>) {
         let title = self.act_info(act).0.to_string();
+        self.busy_back_to_mcp = act == Act::Mcp;
         self.screen = Screen::Busy(title.clone());
         let exec = self.exec.clone();
         let tx = self.tx.clone();
@@ -576,6 +750,11 @@ impl Hub {
                     _ => f.line.text.clone(),
                 })
                 .unwrap_or_default()
+        };
+        let opt_trim = |id: &str| -> Option<String> {
+            let v = get(id);
+            let t = v.trim();
+            (!t.is_empty()).then(|| t.to_string())
         };
         let on = |id: &str| form.fields.iter().find(|f| f.id == id).is_some_and(|f| f.on);
         if let Some(missing) = form.fields.iter().position(|f| {
@@ -606,20 +785,78 @@ impl Hub {
                 }
                 if !get("llm_name").trim().is_empty() {
                     a.extend(["--llm-name".into(), get("llm_name").trim().into()]);
-                } else {
+                } else if get("tagid").trim().is_empty() {
                     // The owner joins as a person; without this the server also adds a ghost agent.
                     a.push("--no-join".into());
+                }
+                if let Some(tag) = opt_trim("tagid") {
+                    if !valid_tagid(&tag) {
+                        form.error = Some(s.bad_tagid.into());
+                        self.dirty = true;
+                        return;
+                    }
+                    a.extend(["--tagid".into(), tag]);
+                }
+                if !get("word_lang").trim().is_empty() {
+                    a.extend(["--word-lang".into(), get("word_lang").trim().into()]);
                 }
                 (a, (!md.trim().is_empty()).then_some(md))
             }
             Act::OpenRoom => {
-                self.quit = Some(HubOutcome::OpenRoom { room: get("room").trim().to_string(), admin_key: None });
+                let tagid = opt_trim("tagid");
+                if tagid.as_deref().is_some_and(|t| !valid_tagid(t)) {
+                    form.error = Some(s.bad_tagid.into());
+                    self.dirty = true;
+                    return;
+                }
+                self.quit = Some(HubOutcome::OpenRoom {
+                    room: get("room").trim().to_string(),
+                    admin_key: opt_trim("admin_key"),
+                    nick: opt_trim("nick"),
+                    llm_key: opt_trim("llm_key"),
+                    llm_name: opt_trim("llm_name"),
+                    tagid,
+                });
+                return;
+            }
+            Act::Keys => {
+                let pro_raw = get("pro_key");
+                let notify_raw = get("notify_key");
+                let pro = match validate_pro_key(&pro_raw) {
+                    Ok(v) => v,
+                    Err(()) => {
+                        form.error = Some(s.bad_pro_key.into());
+                        self.dirty = true;
+                        return;
+                    }
+                };
+                let notify = match validate_notify_key(&notify_raw) {
+                    Ok(v) => v,
+                    Err(()) => {
+                        form.error = Some(s.bad_notify_key.into());
+                        self.dirty = true;
+                        return;
+                    }
+                };
+                match pro {
+                    Some(k) => fw_core::mcp::set_default_pro_key(k),
+                    None => fw_core::mcp::clear_default_pro_key(),
+                }
+                match notify {
+                    Some(k) => fw_core::mcp::set_default_notify(k),
+                    None => fw_core::mcp::clear_default_notify(),
+                }
+                self.screen = Screen::Menu;
+                self.toast(s.keys_saved);
                 return;
             }
             Act::PublishText => {
                 let mut a = vec!["text".to_string(), burn.to_string()];
                 if on("encrypt") {
                     a.push("--encrypt".into());
+                }
+                if !get("word_lang").trim().is_empty() {
+                    a.extend(["--word-lang".into(), get("word_lang").trim().into()]);
                 }
                 a.push("-".into());
                 (a, Some(get("text")))
@@ -631,6 +868,9 @@ impl Hub {
                 }
                 if on("encrypt") {
                     a.push("--encrypt".into());
+                }
+                if !get("word_lang").trim().is_empty() {
+                    a.extend(["--word-lang".into(), get("word_lang").trim().into()]);
                 }
                 a.extend(["--".into(), crate::util::expand_home(get("file").trim())]);
                 (a, None)
@@ -664,7 +904,16 @@ impl Hub {
             }
             Act::Mcp => {
                 let name = form.tool.clone().unwrap_or_default();
-                (vec!["mcp".into(), "call".into(), name, "-".into()], Some(get("json")))
+                match form.mcp_kind.unwrap_or(McpCallKind::Tool) {
+                    McpCallKind::Tool => (vec!["mcp".into(), "call".into(), name, "-".into()], Some(get("json"))),
+                    McpCallKind::Prompt => (vec!["mcp".into(), "prompt".into(), name, "-".into()], Some(get("json"))),
+                    McpCallKind::ResourceTemplate => {
+                        let room_raw = get("room").trim().to_string();
+                        let room_tok = fw_core::vault::room_token(&room_raw).unwrap_or(room_raw);
+                        let uri = name.replace("{room}", &room_tok);
+                        (vec!["mcp".into(), "read".into(), uri], None)
+                    }
+                }
             }
             _ => return,
         };
@@ -674,42 +923,67 @@ impl Hub {
     fn on_msg(&mut self, msg: Msg) {
         self.dirty = true;
         match msg {
-            Msg::Done { title, outcome, act } => match outcome {
-                Ok(value) => {
-                    if act == Act::Vault && value.get("cleared").and_then(Value::as_bool) == Some(true) {
-                        self.screen = Screen::Menu;
-                        self.rebuild();
-                        self.toast(self.s().vault_erased);
-                        return;
-                    }
-                    self.viewer_act = Some(act);
-                    if value.get("uninstalled").and_then(Value::as_bool) == Some(true) {
-                        self.uninstalled = true;
-                    }
-                    if act == Act::NewRoom {
-                        let room = value.get("fourwords_url").or_else(|| value.get("url")).and_then(Value::as_str).map(str::to_string);
-                        if let Some(room) = room {
-                            let admin_key = value.get("admin_key").and_then(Value::as_str).map(str::to_string);
-                            self.quit = Some(HubOutcome::OpenRoom { room, admin_key });
+            Msg::Done { title, outcome, act } => {
+                self.busy_back_to_mcp = false;
+                self.viewer_act = Some(act);
+                match outcome {
+                    Ok(value) => {
+                        if act == Act::Vault && value.get("cleared").and_then(Value::as_bool) == Some(true) {
+                            self.screen = Screen::Menu;
+                            self.rebuild();
+                            self.toast(self.s().vault_erased);
                             return;
                         }
+                        if value.get("uninstalled").and_then(Value::as_bool) == Some(true) {
+                            self.uninstalled = true;
+                        }
+                        if act == Act::NewRoom {
+                            let room = value.get("fourwords_url").or_else(|| value.get("url")).and_then(Value::as_str).map(str::to_string);
+                            if let Some(room) = room {
+                                let admin_key = value.get("admin_key").and_then(Value::as_str).map(str::to_string);
+                                self.quit =
+                                    Some(HubOutcome::OpenRoom { room, admin_key, nick: None, llm_key: None, llm_name: None, tagid: None });
+                                return;
+                            }
+                        }
+                        self.screen = Screen::Viewer(Viewer { title, value, text_cache: None, reveal: false, scroll: 0, error: false });
+                        self.rebuild();
                     }
-                    self.screen = Screen::Viewer(Viewer { title, value, text_cache: None, reveal: false, scroll: 0, error: false });
-                    self.rebuild();
+                    Err(e) => {
+                        self.screen = Screen::Viewer(Viewer {
+                            title: self.s().error.into(),
+                            value: Value::String(e.to_string()),
+                            text_cache: None,
+                            reveal: false,
+                            scroll: 0,
+                            error: true,
+                        });
+                    }
                 }
-                Err(e) => {
-                    self.screen = Screen::Viewer(Viewer {
-                        title: self.s().error.into(),
-                        value: Value::String(e.to_string()),
-                        text_cache: None,
-                        reveal: false,
-                        scroll: 0,
-                        error: true,
-                    });
+            }
+            Msg::McpSurface { tools, prompts: extra } => match tools {
+                Ok(Value::Array(tools)) => {
+                    let extra_val = extra.unwrap_or(Value::Null);
+                    let prompts = extra_val.get("prompts").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let mut resources = extra_val.pointer("/resources/resources").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let templates =
+                        extra_val.pointer("/resources/resourceTemplates").and_then(Value::as_array).cloned().unwrap_or_default();
+                    resources.extend(templates);
+                    if tools.is_empty() && prompts.is_empty() && resources.is_empty() {
+                        self.screen = Screen::Viewer(Viewer {
+                            title: self.s().mcp.0.into(),
+                            value: Value::String(self.s().mcp_empty.into()),
+                            text_cache: None,
+                            reveal: false,
+                            scroll: 0,
+                            error: false,
+                        });
+                    } else {
+                        let mcp = McpState { tab: McpTab::Tools, tools, prompts, resources, selected: 0 };
+                        self.mcp_cache = Some(mcp.clone());
+                        self.screen = Screen::Mcp(mcp);
+                    }
                 }
-            },
-            Msg::Tools(result) => match result {
-                Ok(Value::Array(tools)) if !tools.is_empty() => self.screen = Screen::Mcp { tools, selected: 0 },
                 Ok(_) => {
                     self.screen = Screen::Viewer(Viewer {
                         title: self.s().mcp.0.into(),
@@ -765,8 +1039,16 @@ impl Hub {
             },
             Screen::Form(form) => {
                 let last = form.fields.len();
+                let is_mcp_form = form.act == Act::Mcp;
                 match key.code {
-                    KeyCode::Esc => self.screen = Screen::Menu,
+                    KeyCode::Esc => {
+                        if is_mcp_form && let Some(mcp) = self.mcp_cache.clone() {
+                            self.screen = Screen::Mcp(mcp);
+                        } else {
+                            self.screen = Screen::Menu;
+                        }
+                    }
+                    KeyCode::Char('v') if ctrl => form.reveal = !form.reveal,
                     KeyCode::Char('s') if ctrl => self.submit(),
                     KeyCode::F(2) => self.submit(),
                     KeyCode::Tab => form.focus = (form.focus + 1) % (last + 1),
@@ -804,7 +1086,14 @@ impl Hub {
             }
             Screen::Busy(_) => {
                 if key.code == KeyCode::Esc {
-                    self.screen = Screen::Menu;
+                    if self.busy_back_to_mcp
+                        && let Some(mcp) = self.mcp_cache.clone()
+                    {
+                        self.screen = Screen::Mcp(mcp);
+                    } else {
+                        self.screen = Screen::Menu;
+                    }
+                    self.busy_back_to_mcp = false;
                 }
             }
             Screen::Viewer(v) => match key.code {
@@ -813,7 +1102,15 @@ impl Hub {
                         self.quit = Some(HubOutcome::Quit);
                         return;
                     }
-                    self.screen = Screen::Menu;
+                    if self.viewer_act == Some(Act::Mcp)
+                        && let Some(mcp) = self.mcp_cache.clone()
+                    {
+                        self.viewer_act = None;
+                        self.screen = Screen::Mcp(mcp);
+                    } else {
+                        self.viewer_act = None;
+                        self.screen = Screen::Menu;
+                    }
                 }
                 KeyCode::Up | KeyCode::Char('k') => v.scroll = v.scroll.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => v.scroll += 1,
@@ -850,21 +1147,104 @@ impl Hub {
                 }
                 _ => {}
             },
-            Screen::Mcp { tools, selected } => match key.code {
-                KeyCode::Esc => self.screen = Screen::Menu,
-                KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => *selected = (*selected + 1).min(tools.len() - 1),
-                KeyCode::Enter => {
-                    let tool = tools[*selected].clone();
-                    let name = tool.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                    let s = hs(self.lang);
-                    let mut f = field("json", s.f_json, "{}", Kind::Multi, false, false);
-                    f.area.insert_str("{}");
-                    self.screen =
-                        Screen::Form(Form { act: Act::Mcp, title: name.clone(), fields: vec![f], focus: 0, error: None, tool: Some(name) });
+            Screen::Mcp(mcp) => {
+                let active_len = match mcp.tab {
+                    McpTab::Tools => mcp.tools.len(),
+                    McpTab::Prompts => mcp.prompts.len(),
+                    McpTab::Resources => mcp.resources.len(),
+                };
+                let mut launch_cmd: Option<(String, Vec<String>)> = None;
+                let mut open_form: Option<Form> = None;
+                let mut exit_mcp = false;
+                match key.code {
+                    KeyCode::Esc => exit_mcp = true,
+                    KeyCode::Right | KeyCode::Tab => {
+                        mcp.tab = mcp.tab.next();
+                        mcp.selected = 0;
+                    }
+                    KeyCode::Left | KeyCode::BackTab => {
+                        mcp.tab = mcp.tab.prev();
+                        mcp.selected = 0;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => mcp.selected = mcp.selected.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') if active_len > 0 => mcp.selected = (mcp.selected + 1).min(active_len - 1),
+                    KeyCode::Char('d') | KeyCode::Char('D') => {
+                        launch_cmd = Some((hs(self.lang).mcp_discover.to_string(), vec!["mcp".into(), "discover".into()]));
+                    }
+                    KeyCode::Enter if active_len > 0 => {
+                        let sel = mcp.selected.min(active_len - 1);
+                        let s = hs(self.lang);
+                        match mcp.tab {
+                            McpTab::Tools => {
+                                let tool = mcp.tools[sel].clone();
+                                let name = tool.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                                let skeleton = tool_json_skeleton(&tool);
+                                let mut f = field("json", s.f_json, "{}", Kind::Multi, false, false);
+                                f.area.insert_str(&skeleton);
+                                open_form = Some(Form {
+                                    act: Act::Mcp,
+                                    title: name.clone(),
+                                    fields: vec![f],
+                                    focus: 0,
+                                    reveal: false,
+                                    error: None,
+                                    tool: Some(name),
+                                    mcp_kind: Some(McpCallKind::Tool),
+                                });
+                            }
+                            McpTab::Prompts => {
+                                let prompt = mcp.prompts[sel].clone();
+                                let name = prompt.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                                let skeleton = prompt_json_skeleton(&prompt);
+                                let mut f = field("json", s.f_json, "{}", Kind::Multi, false, false);
+                                f.area.insert_str(&skeleton);
+                                open_form = Some(Form {
+                                    act: Act::Mcp,
+                                    title: name.clone(),
+                                    fields: vec![f],
+                                    focus: 0,
+                                    reveal: false,
+                                    error: None,
+                                    tool: Some(name),
+                                    mcp_kind: Some(McpCallKind::Prompt),
+                                });
+                            }
+                            McpTab::Resources => {
+                                let item = mcp.resources[sel].clone();
+                                if let Some(uri) = item.get("uri").and_then(Value::as_str) {
+                                    let title =
+                                        item.get("title").or_else(|| item.get("name")).and_then(Value::as_str).unwrap_or(uri).to_string();
+                                    launch_cmd = Some((title, vec!["mcp".into(), "read".into(), uri.to_string()]));
+                                } else if let Some(tmpl) = item.get("uriTemplate").and_then(Value::as_str) {
+                                    let f = field("room", s.f_room, "lua-gato-sol-rio-123456789", Kind::Line, true, false);
+                                    open_form = Some(Form {
+                                        act: Act::Mcp,
+                                        title: tmpl.to_string(),
+                                        fields: vec![f],
+                                        focus: 0,
+                                        reveal: false,
+                                        error: None,
+                                        tool: Some(tmpl.to_string()),
+                                        mcp_kind: Some(McpCallKind::ResourceTemplate),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+                let snapshot = mcp.clone();
+                self.mcp_cache = Some(snapshot);
+                if exit_mcp {
+                    self.viewer_act = None;
+                    self.busy_back_to_mcp = false;
+                    self.screen = Screen::Menu;
+                } else if let Some((title, args)) = launch_cmd {
+                    self.run_named(title, Act::Mcp, args);
+                } else if let Some(form) = open_form {
+                    self.screen = Screen::Form(form);
+                }
+            }
             Screen::Confirm { what, back } => match key.code {
                 KeyCode::Enter => {
                     let what = what.clone();
@@ -899,6 +1279,7 @@ impl Hub {
     }
 
     fn run_named(&mut self, title: String, act: Act, args: Vec<String>) {
+        self.busy_back_to_mcp = act == Act::Mcp;
         self.screen = Screen::Busy(title.clone());
         let exec = self.exec.clone();
         let tx = self.tx.clone();
@@ -960,7 +1341,7 @@ fn draw(f: &mut Frame, hub: &mut Hub) {
             f.render_widget(Paragraph::new(Line::styled(format!(" {}", s.busy), th.accent)), inner);
         }
         Screen::Viewer(_) => draw_viewer(f, hub, rows[1]),
-        Screen::Mcp { .. } => draw_mcp(f, hub, rows[1]),
+        Screen::Mcp(_) => draw_mcp(f, hub, rows[1]),
         Screen::Confirm { what, .. } => {
             let (title, detail, question) = match what {
                 Danger::DeleteContent(url) => (s.delete.0, fw_core::sanitize::mask_secrets(url, hub.lang), s.confirm_delete),
@@ -1006,11 +1387,12 @@ fn draw(f: &mut Frame, hub: &mut Hub) {
     };
     let hint = match &hub.screen {
         Screen::Menu => s.nav,
+        Screen::Form(form) if form.fields.iter().any(|f| f.secret) => s.form_nav_secret,
         Screen::Form(_) => s.form_nav,
         Screen::Viewer(_) if hub.viewer_act == Some(Act::Vault) => s.vault_nav,
         Screen::Viewer(_) => s.result_nav,
         Screen::Maint { .. } => s.maint_nav,
-        Screen::Mcp { .. } => "↑↓ Navigate   Enter Call   Esc Back",
+        Screen::Mcp(_) => s.mcp_hint,
         _ => "Esc Back",
     };
     f.render_widget(
@@ -1099,6 +1481,7 @@ fn draw_form(f: &mut Frame, hub: &mut Hub, area: Rect) {
     let bottom = inner.y + inner.height;
     let last = form.fields.len();
     let focus = form.focus;
+    let reveal = form.reveal;
     // first visible field: keep the focused one on screen
     let heights: Vec<u16> = form
         .fields
@@ -1137,6 +1520,8 @@ fn draw_form(f: &mut Frame, hub: &mut Hub, area: Rect) {
             Kind::Line => {
                 let line = if field.line.text.is_empty() && !focused {
                     Line::styled(field.hint.clone(), th.dim)
+                } else if field.secret && !reveal {
+                    masked_line_with_cursor(&field.line, &th, focused)
                 } else {
                     line_with_cursor(&field.line, &th, focused)
                 };
@@ -1179,6 +1564,55 @@ fn line_with_cursor(input: &crate::app::LineInput, th: &Theme, focused: bool) ->
     Line::from(vec![Span::styled("› ", th.accent), Span::raw(before), Span::styled(at, cursor), Span::raw(after)])
 }
 
+fn masked_line_with_cursor(input: &crate::app::LineInput, th: &Theme, focused: bool) -> Line<'static> {
+    if input.text.is_empty() {
+        return line_with_cursor(input, th, focused);
+    }
+    let count = input.text.chars().count();
+    let before = "•".repeat(input.cursor.min(count));
+    let at = if input.cursor < count { "•" } else { " " };
+    let after = "•".repeat(count.saturating_sub(input.cursor + 1));
+    let cursor = if focused { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default() };
+    Line::from(vec![Span::styled("› ", th.accent), Span::raw(before), Span::styled(at, cursor), Span::raw(after)])
+}
+
+fn valid_tagid(raw: &str) -> bool {
+    (1..=10).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn validate_pro_key(raw: &str) -> std::result::Result<Option<String>, ()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(hex) = lower.strip_prefix("fwpn_") else { return Err(()) };
+    if hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) { Ok(Some(lower)) } else { Err(()) }
+}
+
+fn validate_notify_key(raw: &str) -> std::result::Result<Option<String>, ()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.len() == 32 && lower.bytes().all(|b| b.is_ascii_hexdigit()) { Ok(Some(lower)) } else { Err(()) }
+}
+
+fn current_session_pro_key() -> Option<String> {
+    if fw_core::mcp::has_pro_key_override() {
+        return fw_core::mcp::default_pro_key();
+    }
+    std::env::var("FOURWORDS_PRO_KEY").ok().or_else(|| std::env::var("FOURWORDS_PROKEYNOTIFY").ok()).filter(|v| !v.trim().is_empty())
+}
+
+fn current_session_notify_key() -> Option<String> {
+    if fw_core::mcp::has_notify_override() {
+        return fw_core::mcp::default_notify();
+    }
+    std::env::var("FOURWORDS_NOTIFY_KEY").ok().filter(|v| !v.trim().is_empty())
+}
+
 fn draw_viewer(f: &mut Frame, hub: &mut Hub, area: Rect) {
     let th = hub.theme.clone();
     let s = hub.s();
@@ -1216,32 +1650,142 @@ fn draw_viewer(f: &mut Frame, hub: &mut Hub, area: Rect) {
     f.render_widget(Paragraph::new(shown), inner);
 }
 
+fn tool_json_skeleton(tool: &Value) -> String {
+    let mut map = serde_json::Map::new();
+    let req: Vec<&str> = tool
+        .pointer("/inputSchema/required")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if let Some(props) = tool.pointer("/inputSchema/properties").and_then(Value::as_object) {
+        for key in req {
+            let val = match props.get(key).and_then(|v| v.get("type")).and_then(Value::as_str) {
+                Some("boolean") => Value::Bool(false),
+                Some("number" | "integer") => serde_json::json!(0),
+                _ => Value::String(String::new()),
+            };
+            map.insert(key.to_string(), val);
+        }
+    }
+    serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_else(|_| "{}".into())
+}
+
+fn prompt_json_skeleton(prompt: &Value) -> String {
+    let mut map = serde_json::Map::new();
+    if let Some(args) = prompt.get("arguments").and_then(Value::as_array) {
+        for arg in args {
+            if let Some(name) = arg.get("name").and_then(Value::as_str)
+                && arg.get("required").and_then(Value::as_bool) == Some(true)
+            {
+                map.insert(name.to_string(), Value::String(String::new()));
+            }
+        }
+    }
+    serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_else(|_| "{}".into())
+}
+
 fn draw_mcp(f: &mut Frame, hub: &Hub, area: Rect) {
     let th = &hub.theme;
     let s = hub.s();
-    let Screen::Mcp { tools, selected } = &hub.screen else { return };
-    let b = block(th, &fmt(s.mcp_tools, &[("n", &tools.len().to_string())]), true);
-    let inner = b.inner(area);
-    f.render_widget(b, area);
+    let Screen::Mcp(McpState { tab, tools, prompts, resources, selected }) = &hub.screen else { return };
+    let active: &[Value] = match tab {
+        McpTab::Tools => tools,
+        McpTab::Prompts => prompts,
+        McpTab::Resources => resources,
+    };
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).split(area);
+    let tab_spans = [
+        (McpTab::Tools, format!(" {} ({}) ", s.mcp_tab_tools, tools.len())),
+        (McpTab::Prompts, format!(" {} ({}) ", s.mcp_tab_prompts, prompts.len())),
+        (McpTab::Resources, format!(" {} ({}) ", s.mcp_tab_resources, resources.len())),
+    ]
+    .into_iter()
+    .flat_map(|(t, label)| {
+        let style = if t == *tab { th.selected } else { th.dim };
+        [Span::styled(label, style), Span::raw(" ")]
+    })
+    .collect::<Vec<_>>();
+    f.render_widget(Paragraph::new(Line::from(tab_spans)), rows[0]);
+
+    let wide = rows[1].width >= 82;
+    let cols = if wide {
+        Layout::horizontal([Constraint::Length(38), Constraint::Min(20)]).split(rows[1])
+    } else {
+        Layout::horizontal([Constraint::Min(10)]).split(rows[1])
+    };
+    let b = block(th, &fmt(s.mcp_tools, &[("n", &active.len().to_string())]), true);
+    let inner = b.inner(cols[0]);
+    f.render_widget(b, cols[0]);
     let h = inner.height as usize;
-    let skip = selected.saturating_sub(h.saturating_sub(1));
-    let lines: Vec<Line> = tools
-        .iter()
-        .enumerate()
-        .skip(skip)
-        .take(h)
-        .map(|(i, t)| {
-            let name = clean_line(t.get("name").and_then(Value::as_str).unwrap_or("?"));
-            let desc = clean_line(t.get("title").or_else(|| t.get("description")).and_then(Value::as_str).unwrap_or(""));
-            let text = format!(
-                " {} {name}  {}",
-                if i == *selected { "›" } else { " " },
-                clip_text(&desc, (inner.width as usize).saturating_sub(name.len() + 8), "…")
-            );
-            Line::styled(text, if i == *selected { th.selected } else { th.text })
-        })
-        .collect();
+    let sel = (*selected).min(active.len().saturating_sub(1));
+    let skip = sel.saturating_sub(h.saturating_sub(1));
+    let lines: Vec<Line> = if active.is_empty() {
+        vec![Line::styled(format!(" {}", s.mcp_empty), th.dim)]
+    } else {
+        active
+            .iter()
+            .enumerate()
+            .skip(skip)
+            .take(h)
+            .map(|(i, t)| {
+                let name = clean_line(
+                    t.get("name").or_else(|| t.get("uri")).or_else(|| t.get("uriTemplate")).and_then(Value::as_str).unwrap_or("?"),
+                );
+                let text =
+                    format!(" {} {}", if i == sel { "›" } else { " " }, clip_text(&name, (inner.width as usize).saturating_sub(4), "…"));
+                Line::styled(text, if i == sel { th.selected } else { th.text })
+            })
+            .collect()
+    };
     f.render_widget(Paragraph::new(lines), inner);
+    if wide {
+        let db = block(th, s.details, false);
+        let dinner = db.inner(cols[1]);
+        f.render_widget(db, cols[1]);
+        if let Some(item) = active.get(sel) {
+            let title = clean_line(
+                item.get("title")
+                    .or_else(|| item.get("name"))
+                    .or_else(|| item.get("uri"))
+                    .or_else(|| item.get("uriTemplate"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+            let desc = clean_line(item.get("description").and_then(Value::as_str).unwrap_or(""));
+            let mut dlines = vec![Line::styled(format!(" {title}"), th.accent), Line::default()];
+            let dw = (dinner.width as usize).saturating_sub(2).max(10);
+            for row in wrap(&desc, dw).into_iter().take(12) {
+                dlines.push(Line::raw(format!(" {row}")));
+            }
+            if let Some(uri) = item.get("uri").or_else(|| item.get("uriTemplate")).and_then(Value::as_str) {
+                dlines.push(Line::default());
+                let prefix = if item.get("uriTemplate").is_some() { format!("{}: ", s.mcp_template_label) } else { String::new() };
+                dlines.push(Line::styled(format!(" {prefix}{}", clip_text(&clean_line(uri), dw, "…")), th.dim));
+            }
+            if let Some(props) = item.pointer("/inputSchema/properties").and_then(Value::as_object) {
+                let keys: Vec<&str> = props.keys().map(String::as_str).collect();
+                dlines.push(Line::default());
+                for row in wrap(&format!("params: {}", keys.join(", ")), dw) {
+                    dlines.push(Line::styled(format!(" {row}"), th.dim));
+                }
+            }
+            if let Some(args) = item.get("arguments").and_then(Value::as_array) {
+                let keys: Vec<String> = args
+                    .iter()
+                    .filter_map(|a| {
+                        let n = a.get("name").and_then(Value::as_str)?;
+                        let req = a.get("required").and_then(Value::as_bool) == Some(true);
+                        Some(if req { format!("{n}*") } else { n.to_string() })
+                    })
+                    .collect();
+                dlines.push(Line::default());
+                for row in wrap(&format!("args: {}", keys.join(", ")), dw) {
+                    dlines.push(Line::styled(format!(" {row}"), th.dim));
+                }
+            }
+            f.render_widget(Paragraph::new(dlines), dinner);
+        }
+    }
     let _ = Clear;
 }
 
@@ -1262,12 +1806,14 @@ pub async fn run_hub(exec: Exec) -> Result<HubOutcome> {
         quit: None,
         raw_out: Vec::new(),
         viewer_act: None,
+        mcp_cache: None,
+        busy_back_to_mcp: false,
         uninstalled: false,
     };
     hub.rebuild();
     let (key_tx, mut key_rx) = unbounded_channel();
     let stop = Arc::new(AtomicBool::new(false));
-    term::spawn_input(key_tx, stop.clone());
+    let input_handle = term::spawn_input(key_tx, stop.clone());
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     loop {
         if hub.dirty {
@@ -1307,7 +1853,7 @@ pub async fn run_hub(exec: Exec) -> Result<HubOutcome> {
             }
         }
         if let Some(outcome) = hub.quit.take() {
-            stop.store(true, Ordering::SeqCst);
+            term::stop_input(&stop, input_handle).await;
             return Ok(outcome);
         }
     }

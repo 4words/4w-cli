@@ -35,7 +35,7 @@ jobs:
         run: |
           bin="$PWD/target/release/4w"
           if [ "${{ runner.os }}" = "Windows" ]; then bin="$PWD/target/release/4w.exe"; fi
-          FOURWORDS_TEST_BIN="$bin" bun test tests/mcp.test.ts tests/update.test.ts tests/tui.test.ts tests/watch.test.ts tests/room-tui.test.ts
+          FOURWORDS_TEST_BIN="$bin" bun test tests/mcp.test.ts tests/mcp-extended.test.ts tests/update.test.ts tests/tui.test.ts tests/watch.test.ts tests/room-tui.test.ts
 
   legacy-typescript:
     name: TypeScript reference suite

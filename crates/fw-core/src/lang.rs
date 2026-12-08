@@ -22,6 +22,14 @@ impl Lang {
         }
     }
 
+    pub fn api_code(self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::PtBr => "pt",
+            Lang::Es => "es",
+        }
+    }
+
     pub fn next(self) -> Lang {
         match self {
             Lang::En => Lang::PtBr,
@@ -82,5 +90,22 @@ pub fn trs(en: impl Into<String>, ptbr: impl Into<String>, es: impl Into<String>
         Lang::En => en.into(),
         Lang::PtBr => ptbr.into(),
         Lang::Es => es.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_codes_and_normalization() {
+        assert_eq!(Lang::En.api_code(), "en");
+        assert_eq!(Lang::PtBr.api_code(), "pt");
+        assert_eq!(Lang::Es.api_code(), "es");
+        assert_eq!(normalize(Some("pt")), Some(Lang::PtBr));
+        assert_eq!(normalize(Some("pt-BR")), Some(Lang::PtBr));
+        assert_eq!(normalize(Some("en-US")), Some(Lang::En));
+        assert_eq!(normalize(Some("es-419")), Some(Lang::Es));
+        assert_eq!(normalize(Some("fr")), None);
     }
 }

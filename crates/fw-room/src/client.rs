@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 pub struct Auth {
     pub llm_key: Option<String>,
     pub llm_name: Option<String>,
+    pub tagid: Option<String>,
 }
 
 #[derive(Clone)]
@@ -80,6 +81,9 @@ impl RoomClient {
         if let Some(name) = &self.auth.llm_name {
             map.insert("llm_name".into(), Value::String(name.clone()));
         }
+        if let Some(tagid) = &self.auth.tagid {
+            map.insert("tagid".into(), Value::String(tagid.clone()));
+        }
         if with_nick && let Some(nick) = self.nick() {
             map.insert("nick".into(), Value::String(nick));
         }
@@ -103,7 +107,11 @@ impl RoomClient {
     }
 
     pub async fn wait(&self, since: u64, since_doc: u64, timeout_secs: u64) -> Result<Value> {
-        let mut extra = vec![("since", json!(since)), ("timeout_seconds", json!(timeout_secs)), ("mentions_only", json!(false))];
+        self.wait_with_options(since, since_doc, timeout_secs, false).await
+    }
+
+    pub async fn wait_with_options(&self, since: u64, since_doc: u64, timeout_secs: u64, mentions_only: bool) -> Result<Value> {
+        let mut extra = vec![("since", json!(since)), ("timeout_seconds", json!(timeout_secs)), ("mentions_only", json!(mentions_only))];
         if since_doc > 0 {
             extra.push(("since_doc_ts", json!(since_doc)));
         }
@@ -202,6 +210,30 @@ impl RoomClient {
             extra.push(("ban_id", json!(b)));
         }
         self.mcp.call("chat_moderate", self.with(false, extra)).await
+    }
+
+    /// Enables or disables the native `@butler` room assistant (`set_butler`).
+    pub async fn set_butler(&self, admin_key: &str, enabled: bool) -> Result<Value> {
+        self.mcp
+            .call(
+                "chat_moderate",
+                self.with(false, vec![("action", json!("set_butler")), ("admin_key", json!(admin_key)), ("enabled", json!(enabled))]),
+            )
+            .await
+    }
+
+    /// Registers an LLM agent in this room (`chat_register_llm`).
+    pub async fn register_llm(&self, llm_key: &str, llm_name: Option<&str>, tagid: Option<&str>) -> Result<Value> {
+        let mut map = Map::new();
+        map.insert("url".into(), Value::String(self.room.clone()));
+        map.insert("llm_key".into(), Value::String(llm_key.to_string()));
+        if let Some(name) = llm_name.map(str::trim).filter(|s| !s.is_empty()) {
+            map.insert("llm_name".into(), Value::String(name.to_string()));
+        }
+        if let Some(tag) = tagid.map(str::trim).filter(|s| !s.is_empty()) {
+            map.insert("tagid".into(), Value::String(tag.to_string()));
+        }
+        self.mcp.call("chat_register_llm", Value::Object(map)).await
     }
 
     /// Creates a room. Returns the raw `chat_create` payload (links and secret keys included).

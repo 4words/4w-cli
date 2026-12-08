@@ -87,14 +87,14 @@ rtest("sends a message (optimistic until the server echoes it) with the identity
   const s = open(mock);
   await s.waitFor("● live");
   s.type("ola do teste");
-  await s.waitFor("12/2000");
+  await s.waitFor("12/4000");
   s.type(KEY.enter);
   await until(() => mock.calls.some((c) => c.name === "chat_send"));
   expect(mock.calls.find((c) => c.name === "chat_send")!.args).toMatchObject({ text: "ola do teste", nick: "eu-1" });
   await s.waitFor("eu-1 (you)");
   await s.waitFor("ola do teste");
   await s.waitFor("Type a message"); // the composer is empty again (placeholder back)
-  await s.waitFor("Message 0/2000");
+  await s.waitFor("Message 0/4000");
 });
 
 rtest("@mention completes from the people list and sends the full text", async () => {
@@ -463,4 +463,284 @@ rtest("hub: Update / Remove asks for confirmation, then runs the installer in un
   expect(existsSync(join(dir, "config.json"))).toBe(false);
   s.type(KEY.esc); // after removal the hub closes by itself
   expect(await s.exited).toBe(0);
+});
+
+function withExtendedMockProxy() {
+  const base = withMock();
+  const captured: { method: string; name?: string; args?: Record<string, unknown> }[] = [];
+  let butlerEnabled = true;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (req.method === "POST" && url.pathname === "/mcp") {
+        const body = (await req.json()) as { id?: unknown; method?: string; params?: Record<string, any> };
+        const method = body.method ?? "";
+        captured.push({ method, name: body.params?.name, args: body.params?.arguments });
+        const rpc = (result: unknown) =>
+          Response.json({ jsonrpc: "2.0", id: body.id ?? 1, result });
+        if (method === "initialize") {
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: body.id ?? 1,
+              result: {
+                protocolVersion: "2026-07-28",
+                capabilities: { tools: {}, prompts: {}, resources: {} },
+                serverInfo: { name: "FourWords", version: "1.6.0" },
+              },
+            },
+            { headers: { "Mcp-Session-Id": "s" } },
+          );
+        }
+        if (method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (method === "tools/list") {
+          return rpc({
+            tools: [
+              { name: "upload_text", description: "Upload text", inputSchema: { type: "object" } },
+              { name: "chat_create", description: "Create chat room", inputSchema: { type: "object" } },
+              { name: "chat_send", description: "Send message", inputSchema: { type: "object" } },
+            ],
+          });
+        }
+        if (method === "server/discover") {
+          return rpc({ serverInfo: { name: "FourWords", version: "1.6.0" }, extensions: ["io.modelcontextprotocol/skills"] });
+        }
+        if (method === "prompts/list") {
+          return rpc({
+            prompts: [
+              { name: "fourwords_create_room", description: "Create a room prompt", arguments: [{ name: "topic", required: false }] },
+            ],
+          });
+        }
+        if (method === "prompts/get") {
+          return rpc({
+            description: "Create a room prompt",
+            messages: [{ role: "user", content: { type: "text", text: "Room brief: demo" } }],
+          });
+        }
+        if (method === "resources/list") {
+          return rpc({
+            resources: [{ uri: "skill://fourwords-collaboration/SKILL.md", name: "Collaboration skill", mimeType: "text/markdown" }],
+          });
+        }
+        if (method === "resources/templates/list") {
+          return rpc({
+            resourceTemplates: [{ uriTemplate: "fourwords://room/{room}/doc", name: "Room doc" }],
+          });
+        }
+        if (method === "resources/read") {
+          return rpc({
+            contents: [{ uri: body.params?.uri ?? "", mimeType: "text/markdown", text: "# Skill guide" }],
+          });
+        }
+        if (method === "tools/call" && body.params?.name === "chat_moderate" && body.params?.arguments?.action === "set_butler") {
+          butlerEnabled = Boolean(body.params.arguments.enabled);
+          return rpc({
+            content: [{ type: "text", text: JSON.stringify({ ok: true, butler_enabled: butlerEnabled }) }],
+            structuredContent: { ok: true, butler_enabled: butlerEnabled },
+          });
+        }
+        if (method === "tools/call" && (body.params?.name === "upload_text" || body.params?.name === "upload_file")) {
+          return rpc({
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: true,
+                  words: "sol-mar-lua-rio-123456789",
+                  url: "https://4words.example/sol-mar-lua-rio-123456789",
+                  fourwords_url: "https://4words.example/sol-mar-lua-rio-123456789",
+                  delete_url: "https://4words.example/d/del123",
+                }),
+              },
+            ],
+          });
+        }
+        if (method === "tools/call" && body.params?.name === "chat_register_llm") {
+          return rpc({
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: true,
+                  nick: body.params?.arguments?.llm_name ?? "codex-1",
+                  llm_name: body.params?.arguments?.llm_name ?? "codex",
+                  tagid: body.params?.arguments?.tagid ?? null,
+                }),
+              },
+            ],
+          });
+        }
+        const upstream = await fetch(base.mcpUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (method === "tools/call" && (body.params?.name === "chat_join" || body.params?.name === "chat_create")) {
+          const text = (await upstream.text()).replaceAll(base.origin, `http://127.0.0.1:${server.port}`);
+          return new Response(text, { status: upstream.status, headers: upstream.headers });
+        }
+        return new Response(upstream.body, { status: upstream.status, headers: upstream.headers });
+      }
+      const target = new URL(url.pathname + url.search, base.mcpUrl);
+      return fetch(target, {
+        method: req.method,
+        headers: req.headers,
+        body: req.method === "GET" || req.method === "HEAD" ? undefined : req.body,
+      });
+    },
+  });
+  cleanups.push(() => server.stop(true));
+  return { base, captured, mcpUrl: `http://127.0.0.1:${server.port}/mcp`, getButler: () => butlerEnabled };
+}
+
+rtest("owner mode: moderation toggles @butler via F6 then t", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "4w-butler-"));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  const keyFile = join(dir, "admin.key");
+  await writeFile(keyFile, "fwadm_00ff", { mode: 0o600 });
+  const proxy = withExtendedMockProxy();
+  const mockLike = { ...proxy.base, mcpUrl: proxy.mcpUrl };
+  const s = open(mockLike, { args: ["--admin-key-file", keyFile] });
+  await s.waitFor("[owner]");
+  s.type(KEY.f6);
+  await s.waitFor("Active bans");
+  await s.waitFor("butler");
+  s.type("t");
+  await until(() => proxy.captured.some((c) => c.name === "chat_moderate" && c.args?.action === "set_butler"));
+  const enableCall = proxy.captured.find((c) => c.name === "chat_moderate" && c.args?.action === "set_butler")!;
+  expect(enableCall.args).toMatchObject({ admin_key: "fwadm_00ff", action: "set_butler", enabled: true });
+  await until(() => !proxy.captured.find((c) => c.name === "chat_moderate" && c.args?.action === "set_butler" && c.args?.enabled === false));
+  s.type("t");
+  await until(() => proxy.captured.some((c) => c.name === "chat_moderate" && c.args?.action === "set_butler" && c.args?.enabled === false));
+  const disableCall = proxy.captured.filter((c) => c.name === "chat_moderate" && c.args?.action === "set_butler").at(-1)!;
+  expect(disableCall.args).toMatchObject({ admin_key: "fwadm_00ff", action: "set_butler", enabled: false });
+});
+
+rtest("hub: MCP explorer switches between Tools, Prompts, and Resources tabs and runs discover", async () => {
+  const proxy = withExtendedMockProxy();
+  const s = openHub({ ...proxy.base, mcpUrl: proxy.mcpUrl });
+  await s.waitFor("MCP explorer");
+  for (let i = 0; i < 20 && !s.screen.text().includes("› MCP explorer"); i++) {
+    s.type(KEY.down);
+    await Bun.sleep(30);
+  }
+  s.type(KEY.enter);
+  await s.waitFor("Tools (3)");
+  await s.waitFor("Prompts (1)");
+  await s.waitFor("Resources (2)");
+  s.type(KEY.tab);
+  await s.waitFor("fourwords_create_room");
+  s.type(KEY.tab);
+  await s.waitFor("skill://fourwords-collaboration/SKILL.md");
+  s.type("d");
+  await until(() => proxy.captured.some((c) => c.method === "server/discover"));
+  await s.waitFor("MCP server discovery");
+  s.type(KEY.esc);
+  await s.waitFor("Resources (2)");
+  s.type(KEY.esc);
+  await s.waitFor("Details");
+});
+
+rtest("hub: Session keys configures prokeynotify for subsequent Publish text calls", async () => {
+  const proxy = withExtendedMockProxy();
+  const s = openHub({ ...proxy.base, mcpUrl: proxy.mcpUrl });
+  await s.waitFor("Session keys");
+  for (let i = 0; i < 20 && !s.screen.text().includes("› Session keys"); i++) {
+    s.type(KEY.down);
+    await Bun.sleep(25);
+  }
+  s.type(KEY.enter);
+  await s.waitFor("Operational PRO key");
+  const proKey = "fwpn_0123456789abcdef0123456789abcdef";
+  s.type(proKey);
+  s.type(KEY.ctrl("s"));
+  await s.waitFor("Session keys updated.");
+  await s.waitFor("Details");
+
+  for (let i = 0; i < 20 && !s.screen.text().includes("› Publish text"); i++) {
+    s.type(KEY.up);
+    await Bun.sleep(25);
+  }
+  s.type(KEY.enter);
+  await s.waitFor("Text or Markdown *");
+  s.type("mensagem pro");
+  s.type(KEY.ctrl("s"));
+  await until(() => proxy.captured.some((c) => c.name === "upload_text"));
+  const call = proxy.captured.find((c) => c.name === "upload_text")!;
+  expect(call.args).toMatchObject({ content: "mensagem pro", prokeynotify: proKey });
+});
+
+rtest("hub: Open room passes custom nickname and owner admin_key to workspace", async () => {
+  const proxy = withExtendedMockProxy();
+  const s = openHub({ ...proxy.base, mcpUrl: proxy.mcpUrl });
+  await s.waitFor("Open a room");
+  s.type(KEY.down);
+  s.type(KEY.enter);
+  await s.waitFor("Room link or code *");
+  s.type("lua-gato-sol-rio-123456789");
+  s.type(KEY.tab);
+  s.type("custom-eu");
+  s.type(KEY.tab);
+  s.type("fwadm_00ff");
+  s.type(KEY.ctrl("s"));
+  await s.waitFor("[owner]");
+  await s.waitFor("● live");
+  s.type("ola custom");
+  s.type(KEY.enter);
+  await until(() => proxy.captured.some((c) => c.name === "chat_send" && c.args?.text === "ola custom"));
+  const sent = proxy.captured.find((c) => c.name === "chat_send" && c.args?.text === "ola custom")!;
+  expect(sent.args).toMatchObject({ nick: "custom-eu", text: "ola custom" });
+  await s.waitFor("custom-eu (you)");
+}, 15000);
+
+rtest("workspace: F4 file prompt encrypts upload with Ctrl+E and posts #key= link", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "4w-f4enc-"));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "segredo.txt");
+  await writeFile(file, "conteudo cifrado na sala");
+  const proxy = withExtendedMockProxy();
+  const s = open({ ...proxy.base, mcpUrl: proxy.mcpUrl });
+  await s.waitFor("● live");
+  s.type(KEY.f4);
+  await s.waitFor("Ctrl+E encrypt");
+  s.type(file);
+  s.type(KEY.ctrl("e"));
+  s.type(KEY.enter);
+  await until(() => proxy.captured.some((c) => c.name === "upload_file"));
+  await until(() => proxy.captured.some((c) => c.name === "chat_send" && String(c.args?.file_url ?? "").includes("#key=")));
+  const sendCall = proxy.captured.find((c) => c.name === "chat_send" && String(c.args?.file_url ?? "").includes("#key="))!;
+  expect(sendCall.args?.filename).toBe("segredo.txt");
+});
+
+rtest("workspace: /register calls chat_register_llm and /mentions filters chat", async () => {
+  const proxy = withExtendedMockProxy();
+  const s = open({ ...proxy.base, mcpUrl: proxy.mcpUrl });
+  await s.waitFor("● live");
+
+  s.type("/register");
+  s.type(KEY.enter);
+  await s.waitFor("Register AI agent");
+  s.type("fwllm_11223344556677889900aabbccddeeff");
+  s.type(KEY.tab);
+  s.type("codex-room");
+  s.type(KEY.tab);
+  s.type("qa1");
+  s.type(KEY.enter);
+  await until(() => proxy.captured.some((c) => c.name === "chat_register_llm"));
+  const reg = proxy.captured.find((c) => c.name === "chat_register_llm")!;
+  expect(reg.args).toMatchObject({
+    llm_key: "fwllm_11223344556677889900aabbccddeeff",
+    llm_name: "codex-room",
+    tagid: "qa1",
+  });
+
+  s.type("/mentions");
+  s.type(KEY.enter);
+  await s.waitFor("Chat [mentions]");
 });

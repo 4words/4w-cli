@@ -67,7 +67,7 @@ pub fn clean_line(text: &str) -> String {
 
 fn secret_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bfw(?:adm|llm)_[0-9a-f]+\b|https://[^\s<>]+/d/[0-9a-f]{32,}\b").expect("valid regex"))
+    RE.get_or_init(|| Regex::new(r"(?i)\bfw(?:adm|llm|pn)_[0-9a-f]+\b|https://[^\s<>]+/d/[0-9a-f]{32,}\b").expect("valid regex"))
 }
 
 pub fn hidden_token(lang: Lang) -> &'static str {
@@ -90,7 +90,7 @@ fn secret_key_name(key: &str) -> bool {
         })
     };
     ["key", "token", "secret", "password", "authorization", "delete_url"].iter().any(|n| word(n))
-        || matches!(lower.as_str(), "apikey" | "deleteurl" | "accesstoken" | "llmkey" | "adminkey")
+        || matches!(lower.as_str(), "apikey" | "deleteurl" | "accesstoken" | "llmkey" | "adminkey" | "prokeynotify" | "pro_key" | "prokey")
 }
 
 /// Pretty JSON with secrets hidden unless `reveal` is set (TUI result viewer).
@@ -131,14 +131,26 @@ mod tests {
 
     #[test]
     fn masks_secrets_in_text_and_json() {
-        let text = "k fwllm_abc123 and fwadm_00ff and https://h.example/d/".to_string() + &"a".repeat(40);
+        let pro = "fwpn_0123456789abcdef0123456789abcdef";
+        let text = format!("k fwllm_abc123 and fwadm_00ff and {pro} and https://h.example/d/{}", "a".repeat(40));
         let masked = mask_secrets(&text, Lang::En);
-        assert!(!masked.contains("abc123") && !masked.contains("00ff") && !masked.contains(&"a".repeat(40)));
+        assert!(
+            !masked.contains("abc123")
+                && !masked.contains("00ff")
+                && !masked.contains("0123456789abcdef0123456789abcdef")
+                && !masked.contains(&"a".repeat(40))
+        );
         assert_eq!(mask_secrets("fwllm_zz plain", Lang::PtBr), "fwllm_zz plain");
-        let value =
-            serde_json::json!({"admin_key": "fwadm_1", "url": "u", "nested": {"delete_url": "x", "llm_key": "y"}, "note": "fwllm_ff"});
+        let value = serde_json::json!({"admin_key": "fwadm_1", "prokeynotify": pro, "url": "u", "nested": {"delete_url": "x", "llm_key": "y"}, "note": "fwllm_ff"});
         let out = json_masked(&value, false, Lang::En);
-        assert!(out.contains("[hidden]") && !out.contains("fwadm_1") && !out.contains("\"x\"") && !out.contains("fwllm_ff"));
-        assert!(json_masked(&value, true, Lang::En).contains("fwadm_1"));
+        assert!(
+            out.contains("[hidden]")
+                && !out.contains("fwadm_1")
+                && !out.contains(pro)
+                && !out.contains("\"x\"")
+                && !out.contains("fwllm_ff")
+        );
+        let revealed = json_masked(&value, true, Lang::En);
+        assert!(revealed.contains("fwadm_1") && revealed.contains(pro));
     }
 }

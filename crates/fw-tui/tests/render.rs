@@ -334,3 +334,114 @@ async fn renders_file_encryption_register_llm_masking_and_mentions_filter() {
     assert!(filtered.contains("@eu-1 ficou ótimo"), "{filtered}");
     assert!(!filtered.contains("tabela:"), "{filtered}");
 }
+
+#[tokio::test]
+async fn renders_butler_welcome_processing_status_and_structured_mentions_filter() {
+    let mcp = Mcp::with_endpoint("http://127.0.0.1:1/mcp".parse().unwrap(), None).unwrap();
+    let client = RoomClient::new(mcp, "lua-gato-sol-rio-123456789", Auth::default());
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app =
+        App::new(client, tx, AppConfig { owner_admin_key: None, llm_key: None, llm_prompt: None, mouse: true, persist_settings: false });
+    app.on_engine_event(Event::Ready(RoomInfo {
+        room: "lua-gato-sol-rio-123456789".into(),
+        nick: "eu-1".into(),
+        link: Some("https://4words.example/lua-gato-sol-rio-123456789".into()),
+        ..Default::default()
+    }));
+    let human = Participant {
+        nick: "eu-1".into(),
+        role: Role::Human,
+        via: vec!["sse".into()],
+        model: None,
+        tagid: None,
+        native: false,
+        status: None,
+        status_detail: None,
+        status_since: None,
+    };
+    let butler = Participant {
+        nick: "butler".into(),
+        role: Role::Llm,
+        via: vec!["system".into()],
+        model: Some("butler".into()),
+        tagid: None,
+        native: true,
+        status: Some("processing".into()),
+        status_detail: Some("guard_check".into()),
+        status_since: Some(100),
+    };
+    app.on_engine_event(Event::Presence(vec![human.clone(), butler]));
+
+    // Welcome appears in EN, PT-BR, and ES (no "No messages yet" placeholder), and processing renders in the strip & People pane.
+    app.set_lang(Lang::En);
+    let en_wide = render(&mut app, 140, 34);
+    assert!(en_wide.contains("butler [butler]"), "{en_wide}");
+    assert!(
+        en_wide.contains("proactive assistant")
+            && en_wide.contains("Shared Document")
+            && en_wide.contains("press F5")
+            && en_wide.contains("(Share)")
+            && en_wide.contains("LLM Prompt"),
+        "{en_wide}"
+    );
+    assert!(!en_wide.contains("No messages yet"), "{en_wide}");
+    assert!(en_wide.contains("◐ butler [butler] pro"), "{en_wide}");
+    let en_med = render(&mut app, 100, 34);
+    assert!(en_med.contains("◐ butler [butler] processing"), "{en_med}");
+
+    app.set_lang(Lang::PtBr);
+    let pt_med = render(&mut app, 100, 34);
+    assert!(
+        pt_med.contains("assistente proativo")
+            && pt_med.contains("Documento Compartilhado")
+            && pt_med.contains("pressione F5")
+            && pt_med.contains("(Compartilhar)"),
+        "{pt_med}"
+    );
+    assert!(pt_med.contains("◐ butler [butler] processando"), "{pt_med}");
+
+    app.set_lang(Lang::Es);
+    let es_med = render(&mut app, 100, 34);
+    assert!(
+        es_med.contains("asistente proactivo")
+            && es_med.contains("Documento Compartido")
+            && es_med.contains("pulsa")
+            && es_med.contains("F5 (Compartir)"),
+        "{es_med}"
+    );
+    assert!(es_med.contains("◐ butler [butler] procesando"), "{es_med}");
+
+    // In /mentions filter, synthetic welcome hides cleanly so mentions_empty appears when no real mentions exist.
+    app.set_lang(Lang::En);
+    app.run_cmd(Cmd::ToggleMentions);
+    let only_mentions_empty = render(&mut app, 140, 34);
+    assert!(only_mentions_empty.contains("No messages mentioning you yet."), "{only_mentions_empty}");
+    assert!(!only_mentions_empty.contains("proactive assistant"), "{only_mentions_empty}");
+
+    // A live @butler reply targeting `eu-1` only via `mentions: ["eu-1"]` appears under /mentions and removes the empty note.
+    app.on_engine_event(Event::Messages {
+        messages: vec![Message {
+            seq: 1,
+            nick: "butler".into(),
+            ts: fw_core::config::now_ms(),
+            role: Role::Llm,
+            native_assistant: true,
+            mentions: vec!["eu-1".into()],
+            text: "Resumo pronto sem arroba no texto.".into(),
+            file_url: None,
+            filename: None,
+        }],
+        mentioned_me: true,
+    });
+    let with_butler_reply = render(&mut app, 140, 34);
+    assert!(with_butler_reply.contains("Resumo pronto sem arroba no texto."), "{with_butler_reply}");
+
+    // Returning to full chat and removing butler restores no_messages only if real messages are empty.
+    app.run_cmd(Cmd::ToggleMentions);
+    app.state.messages.clear();
+    app.chat_cache = None;
+    app.on_engine_event(Event::Presence(vec![human]));
+    let without_butler = render(&mut app, 140, 34);
+    assert!(without_butler.contains("No messages yet. Say hello!"), "{without_butler}");
+    assert!(!without_butler.contains("proactive assistant"), "{without_butler}");
+}

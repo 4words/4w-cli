@@ -502,12 +502,14 @@ impl Run {
                     self.presence(list);
                 }
             }
-            Some("msg") => {
+            Some("msg") | Some("mention") => {
                 if let Some(message) = Message::from_value(&data)
                     && message.seq > self.cursor
                 {
+                    let mentioned_me =
+                        event.event.as_deref() == Some("mention") || data.get("mentioned").and_then(Value::as_bool).unwrap_or(false);
                     self.cursor = message.seq;
-                    self.emit(Event::Messages { messages: vec![message], mentioned_me: false });
+                    self.emit(Event::Messages { messages: vec![message], mentioned_me });
                 }
             }
             Some("doc") => {

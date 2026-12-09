@@ -169,15 +169,17 @@ fn participant_badge(app: &App, p: &Participant) -> Vec<Span<'static>> {
     {
         spans.push(Span::styled(format!(" ({tag})"), th.dim));
     }
-    if p.status.as_deref() == Some("working") {
-        spans.push(Span::styled(format!(" {}", app.s.working), th.warn));
+    match p.status.as_deref() {
+        Some("working") => spans.push(Span::styled(format!(" {}", app.s.working), th.warn)),
+        Some("processing") => spans.push(Span::styled(format!(" {}", app.s.processing), th.warn)),
+        _ => {}
     }
     spans
 }
 
 fn presence_dot(app: &App, p: &Participant) -> (&'static str, Style) {
     let sym = app.theme.sym();
-    if p.status.as_deref() == Some("working") { (sym.busy, app.theme.warn) } else { (sym.online, app.theme.ok) }
+    if matches!(p.status.as_deref(), Some("working" | "processing")) { (sym.busy, app.theme.warn) } else { (sym.online, app.theme.ok) }
 }
 
 fn draw_people_strip(f: &mut Frame, app: &App, area: Rect) {
@@ -230,11 +232,27 @@ fn build_chat(app: &App, w: usize) -> (Vec<Line<'static>>, Vec<(usize, usize)>, 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut spans_out = Vec::with_capacity(app.state.messages.len());
     let mut indices_out = Vec::with_capacity(app.state.messages.len());
+    if app.has_butler() && !app.mentions_only {
+        let mut head = vec![Span::raw(" ")];
+        if !compact {
+            let stamp = app.butler_welcome_ts.map(|ts| format!("{} ", clock(ts))).unwrap_or_else(|| "      ".into());
+            head.push(Span::styled(stamp, th.dim));
+            head.push(Span::raw(" "));
+        } else {
+            head.push(Span::raw(" "));
+        }
+        head.push(Span::styled(clip("butler", w.saturating_sub(indent + 6), sym.ellipsis), th.nick_style("butler")));
+        head.push(Span::styled(format!(" [{}]", app.s.butler), th.accent));
+        lines.push(Line::from(head));
+        for row in wrap(app.s.butler_welcome, w.saturating_sub(indent)) {
+            lines.push(Line::from(vec![Span::raw(" ".repeat(indent)), Span::styled(row, th.text)]));
+        }
+    }
     let mut prev: Option<(&str, u64, i32)> = None;
     let mut rule_before = false;
     for (msg_idx, m) in app.state.messages.iter().enumerate() {
         let mine = app.my_message(m);
-        let mention = !mine && fw_room::mentions_with_tag(&m.text, &app.state.my_nick, app.state.my_tagid.as_deref(), app.state.my_role());
+        let mention = !mine && fw_room::message_mentions(m, &app.state.my_nick, app.state.my_tagid.as_deref(), app.state.my_role());
         if app.mentions_only && !mention {
             continue;
         }
@@ -301,7 +319,7 @@ fn build_chat(app: &App, w: usize) -> (Vec<Line<'static>>, Vec<(usize, usize)>, 
     (lines, spans_out, indices_out)
 }
 
-fn chat_key(app: &App, w: usize) -> (usize, usize, bool, bool, fw_core::Lang, usize, Option<u64>) {
+fn chat_key(app: &App, w: usize) -> (usize, usize, bool, bool, fw_core::Lang, usize, Option<u64>, bool) {
     (
         w,
         app.state.messages.len(),
@@ -310,6 +328,7 @@ fn chat_key(app: &App, w: usize) -> (usize, usize, bool, bool, fw_core::Lang, us
         app.lang,
         app.theme.name as usize + if app.theme.unicode { 10 } else { 0 },
         app.first_unread_seq,
+        app.has_butler(),
     )
 }
 
@@ -367,10 +386,8 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     let end = total.saturating_sub(scroll);
     let start = end.saturating_sub(h);
     let mut visible: Vec<Line<'static>> = lines[start..end].to_vec();
-    if app.state.messages.is_empty() && app.pending.is_empty() {
-        visible = vec![Line::styled(app.s.no_messages, th.dim)];
-    } else if app.mentions_only && total == 0 && app.pending.is_empty() {
-        visible = vec![Line::styled(app.s.mentions_empty, th.dim)];
+    if total == 0 && app.pending.is_empty() {
+        visible = vec![Line::styled(if app.mentions_only { app.s.mentions_empty } else { app.s.no_messages }, th.dim)];
     }
     let pad = h.saturating_sub(visible.len());
     let text_area = Rect { x: inner.x, y: inner.y + pad as u16, width: inner.width.saturating_sub(1), height: inner.height - pad as u16 };

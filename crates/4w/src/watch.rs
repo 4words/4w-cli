@@ -157,7 +157,7 @@ pub async fn run(rest: &[String]) -> Result<()> {
     let (opts, jsonl) = parse(rest)?;
     opts.client.mcp().ensure_ready(false).await?;
     if !jsonl && interactive() {
-        return fw_tui::run_room(fw_tui::RoomLaunch {
+        let _ = fw_tui::run_room(fw_tui::RoomLaunch {
             client: opts.client,
             sync: opts.sync,
             mouse: opts.mouse,
@@ -165,7 +165,8 @@ pub async fn run(rest: &[String]) -> Result<()> {
             llm_prompt: fw_core::vault::llm_prompt_for(&opts.room),
             vault_link: None,
         })
-        .await;
+        .await?;
+        return Ok(());
     }
     stream_jsonl(opts).await
 }
@@ -259,7 +260,7 @@ pub async fn create_and_open(rest: &[String]) -> Result<Option<crate::commands::
     mcp.ensure_ready(false).await?;
     let auth = Auth { tagid: human_tagid, ..Default::default() };
     let client = RoomClient::new(mcp, link.clone(), auth).with_web_url(web_url);
-    fw_tui::run_room(fw_tui::RoomLaunch {
+    let outcome = fw_tui::run_room(fw_tui::RoomLaunch {
         client,
         sync: SyncOptions::default(),
         mouse: true,
@@ -268,13 +269,15 @@ pub async fn create_and_open(rest: &[String]) -> Result<Option<crate::commands::
         vault_link: Some(link.clone()),
     })
     .await?;
-    println!(
-        "{}",
-        trs(
-            format!("Room: {link}\nCredentials stay in the local vault for 24 h (4w history)."),
-            format!("Sala: {link}\nAs credenciais ficam no cofre local por 24 h (4w history)."),
-            format!("Sala: {link}\nLas credenciales quedan en la bóveda local por 24 h (4w history)."),
-        )
-    );
+    if outcome == fw_tui::RoomOutcome::Back {
+        println!(
+            "{}",
+            trs(
+                format!("Room: {link}\nCredentials stay in the local vault for 24 h (4w history)."),
+                format!("Sala: {link}\nAs credenciais ficam no cofre local por 24 h (4w history)."),
+                format!("Sala: {link}\nLas credenciales quedan en la bóveda local por 24 h (4w history)."),
+            )
+        );
+    }
     Ok(Some(crate::commands::Output::Json(Value::Null)))
 }

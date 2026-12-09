@@ -162,7 +162,7 @@ async fn launch_hub() -> Result<()> {
                 let client =
                     RoomClient::new(mcp, room.clone(), Auth { llm_key, llm_name, tagid }).with_fixed_nick(nick).with_web_url(web_url);
                 let llm_prompt = fw_core::vault::llm_prompt_for(&room);
-                fw_tui::run_room(fw_tui::RoomLaunch {
+                let outcome = fw_tui::run_room(fw_tui::RoomLaunch {
                     client,
                     sync: SyncOptions::default(),
                     mouse: true,
@@ -171,6 +171,9 @@ async fn launch_hub() -> Result<()> {
                     vault_link: Some(room),
                 })
                 .await?;
+                if outcome == fw_tui::RoomOutcome::Terminate {
+                    return Ok(());
+                }
             }
         }
     }

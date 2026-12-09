@@ -15,10 +15,17 @@ pub mod util;
 use app::{App, AppConfig, AppMsg};
 use fw_core::{Result, vault};
 use fw_room::{Event, RoomClient, SyncOptions};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::sync::mpsc::unbounded_channel;
+
+/// Outcome of leaving the room workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomOutcome {
+    /// User chose to leave the room cleanly (return to hub or caller).
+    Back,
+    /// Process received a termination signal or lost its terminal.
+    Terminate,
+}
 
 pub struct RoomLaunch {
     pub client: RoomClient,
@@ -43,24 +50,8 @@ fn remember_room(link: &str) {
     });
 }
 
-async fn wait_for_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) else {
-            return std::future::pending().await;
-        };
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = hup.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    std::future::pending::<()>().await
-}
-
-/// Opens the full-screen room workspace and runs until the user quits.
-pub async fn run_room(launch: RoomLaunch) -> Result<()> {
+/// Opens the full-screen room workspace and runs until the user quits or the terminal closes.
+pub async fn run_room(launch: RoomLaunch) -> Result<RoomOutcome> {
     let room = launch.client.room().to_string();
     let llm_key = launch.client.auth().llm_key.clone().or_else(|| vault::llm_key_for(&room));
     let owner_key = launch.owner_admin_key.or_else(|| vault::admin_key_for(&room));
@@ -78,27 +69,37 @@ pub async fn run_room(launch: RoomLaunch) -> Result<()> {
     drop(dummy_tx);
     let mut events = std::mem::replace(&mut session.events, dummy_rx);
     let (key_tx, mut key_rx) = unbounded_channel();
-    let stop = Arc::new(AtomicBool::new(false));
-    let input_handle = term::spawn_input(key_tx, stop.clone());
+    let input = term::spawn_input(key_tx);
     let mut tick = tokio::time::interval(Duration::from_millis(500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut remembered = false;
-    let signal = wait_for_signal();
+    let mut terminated = false;
+    let signal = term::wait_for_signal();
     tokio::pin!(signal);
     loop {
         if app.dirty {
             for raw in app.raw_out.drain(..) {
                 term.write_raw(&raw);
             }
-            term.terminal.draw(|frame| ui::draw(frame, &mut app))?;
+            if term.terminal.draw(|frame| ui::draw(frame, &mut app)).is_err() {
+                terminated = true;
+                break;
+            }
             app.dirty = false;
         }
         tokio::select! {
-            Some(ev) = key_rx.recv() => {
-                app.on_term_event(ev);
-                while let Ok(more) = key_rx.try_recv() {
-                    app.on_term_event(more);
+            ev = key_rx.recv() => match ev {
+                Some(ev) => {
+                    app.on_term_event(ev);
+                    while let Ok(more) = key_rx.try_recv() {
+                        app.on_term_event(more);
+                    }
                 }
-            }
+                None => {
+                    terminated = true;
+                    break;
+                }
+            },
             Some(ev) = events.recv() => {
                 if !remembered
                     && let Event::Ready(info) = &ev {
@@ -112,13 +113,16 @@ pub async fn run_room(launch: RoomLaunch) -> Result<()> {
             }
             Some(msg) = msg_rx.recv() => app.on_msg(msg),
             _ = tick.tick() => app.on_tick(),
-            _ = &mut signal => break,
+            _ = &mut signal => {
+                terminated = true;
+                break;
+            }
         }
         if app.quit {
             break;
         }
     }
-    term::stop_input(&stop, input_handle).await;
+    input.stop().await;
     session.stop();
-    Ok(())
+    Ok(if terminated { RoomOutcome::Terminate } else { RoomOutcome::Back })
 }

@@ -359,7 +359,7 @@ pub struct AppConfig {
 }
 
 pub struct ChatCache {
-    pub key: (usize, usize, bool, bool, Lang, usize, Option<u64>),
+    pub key: (usize, usize, bool, bool, Lang, usize, Option<u64>, bool),
     pub lines: Vec<ratatui::text::Line<'static>>,
     /// First line index and line count of each visible message (index-aligned with `indices`).
     pub spans: Vec<(usize, usize)>,
@@ -414,6 +414,7 @@ pub struct App {
     pub bell: bool,
     pub chat_width: usize,
     pub persist_settings: bool,
+    pub butler_welcome_ts: Option<u64>,
 }
 
 fn new_composer(s: &Strings, th: &Theme) -> TextArea<'static> {
@@ -472,6 +473,7 @@ impl App {
             bell: std::env::var("FOURWORDS_BELL").as_deref() == Ok("1"),
             chat_width: 80,
             persist_settings: cfg.persist_settings,
+            butler_welcome_ts: None,
         }
     }
 
@@ -488,6 +490,10 @@ impl App {
 
     pub fn is_owner(&self) -> bool {
         self.owner_admin_key.is_some()
+    }
+
+    pub fn has_butler(&self) -> bool {
+        self.state.participants.iter().any(|p| p.native || (p.nick == "butler" && p.role == Role::Llm))
     }
 
     pub fn composer_text(&self) -> String {
@@ -564,7 +570,7 @@ impl App {
         if self.state.participants.iter().any(|p| p.role == Role::Llm) {
             names.push("llms".into());
         }
-        if self.state.participants.iter().any(|p| p.native) {
+        if self.has_butler() {
             names.push("butler".into());
         }
         names.push("all".into());
@@ -623,6 +629,16 @@ impl App {
                 }
             }
         }
+        if applied.presence_changed {
+            if self.has_butler() {
+                if self.butler_welcome_ts.is_none() {
+                    self.butler_welcome_ts = Some(fw_core::config::now_ms());
+                }
+            } else {
+                self.butler_welcome_ts = None;
+            }
+            self.chat_cache = None;
+        }
         let live = matches!(self.state.conn, Conn::Live(_));
         for nick in &applied.joined {
             if live && *nick != self.state.my_nick {
@@ -677,6 +693,8 @@ impl App {
                         Err(e) => p.state = SendState::Failed(e.to_string()),
                     }
                 }
+                let messages = &self.state.messages;
+                self.pending.retain(|p| !matches!(p.state, SendState::Sent(seq) if messages.iter().any(|m| m.seq == seq)));
             }
             AppMsg::DocForEdit(result) => match result {
                 Ok(doc) => {
@@ -1391,7 +1409,7 @@ impl App {
             .enumerate()
             .filter(|(_, m)| {
                 !self.my_message(m)
-                    && fw_room::mentions_with_tag(&m.text, &self.state.my_nick, self.state.my_tagid.as_deref(), self.state.my_role())
+                    && fw_room::message_mentions(m, &self.state.my_nick, self.state.my_tagid.as_deref(), self.state.my_role())
             })
             .map(|(i, _)| i)
             .collect()

@@ -478,3 +478,127 @@ async fn web_mode_uses_native_room_routes_without_mcp_room_calls() {
     assert_eq!(calls.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), vec!["upload_file"]);
     feed.session.stop();
 }
+
+#[tokio::test]
+async fn sse_mention_events_deliver_butler_replies_live_in_standard_and_web_modes() {
+    // Standard SSE stream (room join/watch via MCP + /chat/<hash>/events)
+    let (mock, origin) = serve(200, vec![]).await;
+    let c = client(&origin);
+    init(&c).await;
+    let mut feed = Feed::new(start(c, SyncOptions { mode: TransportMode::Sse, ..Default::default() }));
+    feed.next(5, |e| matches!(e, Event::Conn(Conn::Live(Transport::Sse)))).await;
+
+    mock.sse
+        .send((
+            "mention".into(),
+            json!({
+                "seq": 2,
+                "nick": "butler",
+                "ts": 10,
+                "role": "llm",
+                "native_assistant": true,
+                "text": "Só um momento...",
+                "mentions": ["eu-1"],
+                "replyTo": 1,
+                "replyToRole": "human",
+                "mentioned": true
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    // Duplicate seq arriving right after must be ignored cleanly because cursor advanced.
+    mock.sse
+        .send((
+            "mention".into(),
+            json!({"seq": 2, "nick": "butler", "ts": 10, "role": "llm", "native_assistant": true, "text": "dup"}).to_string(),
+        ))
+        .unwrap();
+    mock.sse
+        .send((
+            "mention".into(),
+            json!({
+                "seq": 3,
+                "nick": "butler",
+                "ts": 20,
+                "role": "llm",
+                "native_assistant": true,
+                "text": "Resumo pronto no documento.",
+                "mentions": ["eu-1"]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let ev2 = feed.next(5, |e| matches!(e, Event::Messages { messages, .. } if messages[0].seq == 2)).await;
+    let Event::Messages { messages, mentioned_me } = ev2 else { unreachable!() };
+    assert!(mentioned_me);
+    assert!(messages[0].native_assistant);
+    assert_eq!(messages[0].mentions, vec!["eu-1".to_string()]);
+
+    let ev3 = feed.next(5, |e| matches!(e, Event::Messages { messages, .. } if messages[0].seq == 3)).await;
+    let Event::Messages { messages: m3, mentioned_me: mm3 } = ev3 else { unreachable!() };
+    assert!(mm3, "event: mention must mark mentioned_me=true even without explicit `mentioned` bool");
+    assert_eq!(m3[0].text, "Resumo pronto no documento.");
+    feed.session.stop();
+
+    // Native web-mode SSE stream (/chat/<hash>/events)
+    let (sse, _) = broadcast::channel(16);
+    let state = WebState {
+        mcp_calls: Default::default(),
+        sse,
+        origin: Default::default(),
+        inner: Arc::new(Mutex::new(WebRoomData {
+            nick: "rio-nuvem-310".into(),
+            tag: String::new(),
+            doc_content: "# Doc".into(),
+            doc_version: 1,
+            doc_ts: 5,
+            history: vec![],
+            messages: vec![],
+            seq: 1,
+            butler_enabled: true,
+            moderate_headers: vec![],
+        })),
+    };
+    let app = Router::new()
+        .route("/mcp", post(web_mcp))
+        .route("/a-b-c-d-123456789", axum::routing::head(web_head_combo))
+        .route("/chat/h/events", get(web_events))
+        .route("/chat/h/doc", get(web_get_doc))
+        .route("/chat/h/messages", get(web_messages))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web_origin = format!("http://{}", listener.local_addr().unwrap());
+    *state.origin.lock().unwrap() = web_origin.clone();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let wc = client(&web_origin);
+    init(&wc).await;
+    let mut wfeed = Feed::new(start(wc, SyncOptions { mode: TransportMode::Sse, ..Default::default() }));
+    wfeed.next(5, |e| matches!(e, Event::Conn(Conn::Live(Transport::Sse)))).await;
+
+    state
+        .sse
+        .send((
+            "mention".into(),
+            json!({
+                "seq": 2,
+                "nick": "butler",
+                "ts": 30,
+                "role": "llm",
+                "native_assistant": true,
+                "text": "Aqui está a resposta no modo web.",
+                "mentions": ["rio-nuvem-310"],
+                "mentioned": true
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let wev = wfeed.next(5, |e| matches!(e, Event::Messages { messages, .. } if messages[0].seq == 2)).await;
+    let Event::Messages { messages: wm, mentioned_me: wmm } = wev else { unreachable!() };
+    assert!(wmm);
+    assert!(wm[0].native_assistant);
+    assert_eq!(wm[0].text, "Aqui está a resposta no modo web.");
+    wfeed.session.stop();
+}

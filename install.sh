@@ -4,13 +4,13 @@
 fourwords_install() (
     set -eu
     umask 077
-    version='1.1.2'
-    release='https://github.com/4words/4w-cli/releases/download/v1.1.2'
-    raw='https://raw.githubusercontent.com/4words/4w-cli/v1.1.2'
-    sha_linux_x64='e7f9435adbbe561fecc76defec60fa80ff6162e50bf0f0334a88c32e219e9150'
-    sha_linux_arm64='ba5443fd07e391df6814e907a5b36047aad7f4ae9fe62d65a50d0492b12f74a0'
-    sha_darwin_x64='d0a93f2d78b4a132fb4cfe29d9842ed1120482a1c4c5867c01812fb84f4458cb'
-    sha_darwin_arm64='b0634ae32a204dbaaaeca6cb3271c6fe0d94e1cb1068a400ac63a71dd4e66820'
+    version='1.1.3'
+    release='https://github.com/4words/4w-cli/releases/download/v1.1.3'
+    raw='https://raw.githubusercontent.com/4words/4w-cli/v1.1.3'
+    sha_linux_x64='e03f49bccdb384962a9cbe70672d0c4490796dce508e7f9c2246a75becaac0f5'
+    sha_linux_arm64='2fc21e47494ebe705774676eefe0dae57556124525b57b3dd700fe8b972dcc33'
+    sha_darwin_x64='d60822749559aab854bf677e3358f98a9dd8c70e23e3622459f85b2a77ce958b'
+    sha_darwin_arm64='a1c251c054bb09f1ab485e163b0be6d39a0535eafbd2b04f0e8e2cdccd6a5d46'
     action=install
     local_source=''
     while [ "$#" -gt 0 ]; do

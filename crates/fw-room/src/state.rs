@@ -81,6 +81,41 @@ pub fn mentions(text: &str, nick: &str, role: Role) -> bool {
     mentions_with_tag(text, nick, None, role)
 }
 
+/// Matches `@nick`, `@tagid`, `@all`, or LLM group mentions in `message.text` or structured `message.mentions`.
+pub fn message_mentions(message: &Message, nick: &str, tagid: Option<&str>, role: Role) -> bool {
+    if nick.is_empty() && tagid.is_none_or(str::is_empty) {
+        return false;
+    }
+    if mentions_with_tag(&message.text, nick, tagid, role) {
+        return true;
+    }
+    if message.mentions.is_empty() {
+        return false;
+    }
+    let nick_lower = nick.to_lowercase();
+    let (inline_tag_lower, base_lower) = nick
+        .strip_prefix('(')
+        .and_then(|rest| rest.split_once(") "))
+        .map(|(tag, base)| {
+            (Some(tag.trim().to_lowercase()).filter(|s| !s.is_empty()), Some(base.trim().to_lowercase()).filter(|s| !s.is_empty()))
+        })
+        .unwrap_or((None, None));
+    let tag_lower = tagid.filter(|t| !t.is_empty()).map(str::to_lowercase);
+    message.mentions.iter().any(|raw| {
+        let trimmed = raw.trim();
+        let tok = trimmed.strip_prefix('@').unwrap_or(trimmed).to_lowercase();
+        if tok.is_empty() {
+            return false;
+        }
+        (!nick_lower.is_empty() && tok == nick_lower)
+            || base_lower.as_deref() == Some(tok.as_str())
+            || tag_lower.as_deref() == Some(tok.as_str())
+            || inline_tag_lower.as_deref() == Some(tok.as_str())
+            || matches!(tok.as_str(), "all" | "todos" | "everyone")
+            || (role == Role::Llm && matches!(tok.as_str(), "llm" | "llms" | "ai" | "ia"))
+    })
+}
+
 impl RoomState {
     pub fn my_role(&self) -> Role {
         if self.info.role.as_deref() == Some("llm") { Role::Llm } else { Role::Human }
@@ -103,18 +138,22 @@ impl RoomState {
             }
             Event::Messages { messages, mentioned_me } => {
                 let my_role = self.my_role();
+                let mut any_foreign = false;
                 for message in messages {
                     if message.seq <= self.last_seq && self.messages.iter().any(|m| m.seq == message.seq) {
                         continue;
                     }
-                    if !self.is_mine(&message) && mentions_with_tag(&message.text, &self.my_nick, self.my_tagid.as_deref(), my_role) {
-                        out.mentioned = true;
+                    if !self.is_mine(&message) {
+                        any_foreign = true;
+                        if message_mentions(&message, &self.my_nick, self.my_tagid.as_deref(), my_role) {
+                            out.mentioned = true;
+                        }
                     }
                     self.last_seq = self.last_seq.max(message.seq);
                     self.messages.push_back(message);
                     out.new_messages += 1;
                 }
-                if mentioned_me && out.new_messages > 0 {
+                if mentioned_me && any_foreign {
                     out.mentioned = true;
                 }
                 self.messages.make_contiguous().sort_by_key(|m| m.seq);
@@ -273,5 +312,64 @@ mod tests {
         ]));
         let order: Vec<&str> = state.sorted_participants().into_iter().map(|p| p.nick.as_str()).collect();
         assert_eq!(order, vec!["(api) gemini-101", "ana", "bia", "butler"]);
+    }
+
+    #[test]
+    fn structured_mentions_match_butler_replies_without_at_nick_and_ignore_self_echo() {
+        let mut plain = RoomState { my_nick: "eu-1".into(), ..Default::default() };
+        let butler_reply = Message {
+            seq: 1,
+            nick: "butler".into(),
+            ts: 10,
+            role: Role::Llm,
+            text: "Posso resumir a conversa ou editar o documento.".into(),
+            file_url: None,
+            filename: None,
+            native_assistant: true,
+            mentions: vec!["eu-1".into()],
+        };
+        assert!(message_mentions(&butler_reply, "eu-1", None, Role::Human));
+        let applied = plain.apply(Event::Messages { messages: vec![butler_reply], mentioned_me: false });
+        assert_eq!((applied.new_messages, applied.mentioned), (1, true));
+
+        let own_flagged = Message {
+            seq: 2,
+            nick: "eu-1".into(),
+            ts: 11,
+            role: Role::Human,
+            text: "@butler teste".into(),
+            file_url: None,
+            filename: None,
+            native_assistant: false,
+            mentions: vec!["butler".into()],
+        };
+        let own = plain.apply(Event::Messages { messages: vec![own_flagged], mentioned_me: true });
+        assert_eq!((own.new_messages, own.mentioned), (1, false));
+
+        let by_base_nick = Message {
+            seq: 3,
+            nick: "butler".into(),
+            ts: 12,
+            role: Role::Llm,
+            text: "Atualizei o rascunho.".into(),
+            file_url: None,
+            filename: None,
+            native_assistant: true,
+            mentions: vec!["eu-1".into()],
+        };
+        let by_tag = Message {
+            seq: 4,
+            nick: "ana".into(),
+            ts: 13,
+            role: Role::Human,
+            text: "Veja isso".into(),
+            file_url: None,
+            filename: None,
+            native_assistant: false,
+            mentions: vec!["@dev".into()],
+        };
+        assert!(message_mentions(&by_base_nick, "(dev) eu-1", Some("dev"), Role::Human));
+        assert!(message_mentions(&by_tag, "(dev) eu-1", Some("dev"), Role::Human));
+        assert!(!message_mentions(&by_base_nick, "(dev) outro-2", Some("ops"), Role::Human));
     }
 }

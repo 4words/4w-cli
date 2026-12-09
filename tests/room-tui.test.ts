@@ -763,12 +763,13 @@ rtest("room create: opens directly with native room web identity (no 4w-<number>
   const mcpCalls: { name: string; args: Record<string, unknown> }[] = [];
   const enc = new TextEncoder();
   let currentNick = "rio-nuvem-310";
+  let butlerStatus = "online";
   let seq = 0;
   const messages: Record<string, unknown>[] = [];
   const streams = new Set<ReadableStreamDefaultController<Uint8Array>>();
   const participants = () => [
     { nick: currentNick, role: "human", via: ["sse"] },
-    { nick: "butler", role: "llm", native: true, via: ["system"] },
+    { nick: "butler", role: "llm", native: true, via: ["system"], status: butlerStatus },
   ];
   const push = (event: string, data: unknown) => {
     for (const c of streams) c.enqueue(enc.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
@@ -876,6 +877,9 @@ rtest("room create: opens directly with native room web identity (no 4w-<number>
 
   await waitFor("People (2)");
   await waitFor("rio-nuvem-310 (you)");
+  await waitFor("proactive assistant");
+  await waitFor("Shared Document");
+  await waitFor("LLM Prompt");
   expect(screen.text()).not.toContain("4w-");
 
   term.write("oi web\r");
@@ -884,6 +888,49 @@ rtest("room create: opens directly with native room web identity (no 4w-<number>
   term.write("/nick\r");
   await waitFor("ceu-noz-972 (you)");
   expect(screen.text()).not.toContain("4w-");
+
+  // Send a prompt to @butler and deliver its ack + final answer via SSE `event: mention`
+  term.write("@butler ola\r");
+  await waitFor("@butler ola");
+  butlerStatus = "processing";
+  push("presence", { participants: participants() });
+  await waitFor("◐ butler [butler] pro");
+
+  const ack = {
+    seq: ++seq,
+    nick: "butler",
+    ts: Date.now(),
+    role: "llm",
+    native_assistant: true,
+    text: "Just a moment...",
+    mentions: [currentNick],
+    mentioned: true,
+  };
+  messages.push(ack);
+  push("mention", ack);
+  await waitFor("Just a moment...");
+
+  butlerStatus = "online";
+  push("presence", { participants: participants() });
+  const answer = {
+    seq: ++seq,
+    nick: "butler",
+    ts: Date.now(),
+    role: "llm",
+    native_assistant: true,
+    text: "Live butler answer without at-nick",
+    mentions: [currentNick],
+    mentioned: true,
+  };
+  messages.push(answer);
+  push("mention", answer);
+  await waitFor("Live butler answer without at-nick");
+
+  term.write("/mentions\r");
+  await waitFor("Chat [mentions]");
+  await waitFor("Live butler answer without at-nick");
+  expect(screen.text()).not.toContain("oi web");
+  expect(screen.text()).not.toContain("proactive assistant");
 
   expect(mcpCalls.map((c) => c.name)).toEqual(["chat_create"]);
   expect(mcpCalls[0].args.join_on_create).toBe(false);

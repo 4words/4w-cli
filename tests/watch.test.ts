@@ -17,6 +17,7 @@ function mockRoom(waits: (Record<string, unknown> | number)[], hangAfter = true)
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
+      if (request.method !== "POST") return new Response("not found", { status: 404 });
       const call = await request.json();
       const { id, method, params } = call;
       const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id, result });
@@ -212,6 +213,7 @@ test.skipIf(!isTypeScript || process.platform === "win32" || typeof (Bun as { Te
       hostname: "127.0.0.1",
       port: 0,
       async fetch(request) {
+        if (request.method !== "POST") return new Response("not found", { status: 404 });
         const { id, method, params } = await request.json();
         const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id, result });
         if (method === "initialize") {

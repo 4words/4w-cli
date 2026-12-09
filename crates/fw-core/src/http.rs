@@ -77,6 +77,39 @@ pub fn http_error(status: u16, context: &str) -> Error {
     )
 }
 
+/// A JSON reply from the room's own web API (not MCP): status, parsed body and `Location`.
+#[derive(Debug, Clone)]
+pub struct JsonReply {
+    pub status: u16,
+    pub body: serde_json::Value,
+    pub location: Option<String>,
+}
+
+/// One JSON request to the site's web API. `headers` are added as given. A body that is not
+/// JSON becomes `Value::Null`; the caller decides what the status means.
+pub async fn json_call(
+    method: &str,
+    url: reqwest::Url,
+    body: Option<&serde_json::Value>,
+    headers: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<JsonReply> {
+    let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| Error::other("invalid HTTP method"))?;
+    let mut request = client().request(method, url).header("Accept", "application/json").timeout(timeout);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    let response = request.send().await.map_err(|e| network_error(e, "room"))?;
+    let status = response.status().as_u16();
+    let location = response.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_string);
+    let bytes = read_limited(response, 16 * 1024 * 1024).await?;
+    let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    Ok(JsonReply { status, body, location })
+}
+
 /// Reads a response body into memory, refusing anything above `limit` bytes.
 pub async fn read_limited(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     use futures_util::StreamExt;

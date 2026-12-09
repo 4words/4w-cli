@@ -49,15 +49,20 @@ fn num_of(v: &Value, keys: &[&str]) -> Option<u64> {
 impl Message {
     pub fn from_value(v: &Value) -> Option<Message> {
         let seq = num_of(v, &["seq"])?;
-        let text = str_of(v, &["text"])?;
+        let file_url = str_of(v, &["file_url", "fileUrl"]).or_else(|| v.pointer("/file/url").and_then(Value::as_str)).map(clean_line);
+        let text = match str_of(v, &["text"]) {
+            Some(t) => msg_safe(t),
+            None if file_url.is_some() => String::new(),
+            None => return None,
+        };
         Some(Message {
             seq,
             nick: clean_line(str_of(v, &["nick"]).unwrap_or("?")),
             ts: num_of(v, &["ts"]).unwrap_or(0),
             role: Role::parse(str_of(v, &["role"])),
-            text: msg_safe(text),
-            file_url: str_of(v, &["file_url", "fileUrl"]).map(clean_line),
-            filename: str_of(v, &["filename", "file_name"]).map(clean_line),
+            text,
+            file_url,
+            filename: str_of(v, &["filename", "file_name"]).or_else(|| v.pointer("/file/name").and_then(Value::as_str)).map(clean_line),
             native_assistant: v.get("native_assistant").or_else(|| v.get("nativeAssistant")).and_then(Value::as_bool).unwrap_or(false),
             mentions: v
                 .get("mentions")
@@ -235,6 +240,11 @@ mod tests {
             &json!({"content": "z", "updated_at": 8, "history": [{"version": 1, "nick": "n", "ts": 1, "content": "c", "additions": 2, "rollbackFrom": 0}]}),
         );
         assert_eq!((d2.updated_at, d2.history.len(), d2.history[0].rollback_from), (8, 1, Some(0)));
+        let nested = Message::from_value(&json!({"seq": 4, "nick": "rio-1", "file": {"url": "https://x/arq-1", "name": "a.txt"}})).unwrap();
+        assert_eq!(
+            (nested.text.as_str(), nested.file_url.as_deref(), nested.filename.as_deref()),
+            ("", Some("https://x/arq-1"), Some("a.txt"))
+        );
         assert!(Message::from_value(&json!({"nick": "x"})).is_none());
     }
 }

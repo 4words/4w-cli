@@ -9,13 +9,14 @@
 //! advances the message cursor (it would hide the backlog), cursors only move on messages actually
 //! delivered, and failures back off 1, 2, 4... up to 30 s.
 
-use crate::client::RoomClient;
+use crate::client::{RoomClient, WebProbe};
 use crate::event::{Conn, Event, Transport};
 use crate::model::{Doc, Message, Participant, RoomInfo};
 use futures_util::StreamExt;
 use fw_core::http;
+use fw_core::sanitize::clean_line;
 use fw_core::sse::{SseEvent, SseParser};
-use fw_core::url::Url;
+use fw_core::url::{Url, normalize_target};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -90,6 +91,9 @@ pub fn start(client: RoomClient, opts: SyncOptions) -> Session {
         stream_url: None,
         last_presence: Vec::new(),
         reconnects: 0,
+        web_mode: false,
+        web_ready_sent: false,
+        pending_web_doc: None,
     };
     tokio::spawn(run.drive(opts, ctl_rx));
     Session { client, events, control, cancel }
@@ -129,6 +133,9 @@ struct Run {
     stream_url: Option<String>,
     last_presence: Vec<Participant>,
     reconnects: u32,
+    web_mode: bool,
+    web_ready_sent: bool,
+    pending_web_doc: Option<Doc>,
 }
 
 type Ctl = Option<mpsc::UnboundedReceiver<Control>>;
@@ -210,45 +217,71 @@ impl Run {
         let mut ctl: Ctl = Some(ctl_rx);
         self.conn(Conn::Connecting);
         let mut backoff = Backoff::default();
-        let joined = loop {
-            if self.cancel.is_cancelled() {
-                return;
-            }
-            match self.client.join().await {
-                Ok(v) => break v,
-                Err(error) => {
-                    if error.is_permanent_client_error() {
-                        self.conn(Conn::Ended(error.to_string()));
-                        return;
+        if opts.mode != TransportMode::Poll && self.client.can_use_web() {
+            loop {
+                if self.cancel.is_cancelled() {
+                    return;
+                }
+                match self.client.probe_web().await {
+                    WebProbe::Ready(base, doc) => {
+                        self.web_mode = true;
+                        self.stream_url = Some(format!("{}/events", base.as_str().trim_end_matches('/')));
+                        self.pending_web_doc = Some(doc);
+                        backoff.reset();
+                        break;
                     }
-                    let secs = backoff.next();
-                    self.conn(Conn::Reconnecting { in_secs: secs, reason: error.to_string() });
-                    if !self.pause(secs).await {
-                        return;
+                    WebProbe::Unsupported => break,
+                    WebProbe::Retry(reason) => {
+                        let secs = backoff.next();
+                        self.conn(Conn::Reconnecting { in_secs: secs, reason });
+                        if !self.pause(secs).await {
+                            return;
+                        }
                     }
                 }
             }
-        };
-        backoff.reset();
-        let mut info = RoomInfo::from_join(self.client.room(), &joined);
-        self.client.set_nick(&info.nick);
-        if let Some(nick) = self.client.nick() {
-            info.nick = nick;
         }
-        self.stream_url = info.stream_url.clone();
-        if let Some(expires) = info.expires_at {
-            self.emit(Event::Expires(expires));
+        if !self.web_mode {
+            let joined = loop {
+                if self.cancel.is_cancelled() {
+                    return;
+                }
+                match self.client.join().await {
+                    Ok(v) => break v,
+                    Err(error) => {
+                        if error.is_permanent_client_error() {
+                            self.conn(Conn::Ended(error.to_string()));
+                            return;
+                        }
+                        let secs = backoff.next();
+                        self.conn(Conn::Reconnecting { in_secs: secs, reason: error.to_string() });
+                        if !self.pause(secs).await {
+                            return;
+                        }
+                    }
+                }
+            };
+            backoff.reset();
+            let mut info = RoomInfo::from_join(self.client.room(), &joined);
+            self.client.set_nick(&info.nick);
+            if let Some(nick) = self.client.nick() {
+                info.nick = nick;
+            }
+            self.stream_url = info.stream_url.clone();
+            if let Some(expires) = info.expires_at {
+                self.emit(Event::Expires(expires));
+            }
+            self.emit(Event::Ready(info));
+            if let Some(list) = Participant::list_from(joined.get("participants")) {
+                self.presence(list);
+            }
+            if let Some(markdown) = joined.get("markdown").filter(|m| m.is_object()) {
+                let doc = Doc::from_value(markdown);
+                self.doc(doc, true, 0, 0);
+            }
+            // Backlog. The cursor only moves on delivered messages, never from `join`'s last_seq.
+            self.fill_messages().await;
         }
-        self.emit(Event::Ready(info));
-        if let Some(list) = Participant::list_from(joined.get("participants")) {
-            self.presence(list);
-        }
-        if let Some(markdown) = joined.get("markdown").filter(|m| m.is_object()) {
-            let doc = Doc::from_value(markdown);
-            self.doc(doc, true, 0, 0);
-        }
-        // Backlog. The cursor only moves on delivered messages, never from `join`'s last_seq.
-        self.fill_messages().await;
 
         let mut mode = opts.mode;
         if mode == TransportMode::Auto && (self.client.auth().llm_key.is_some() || self.stream_url.is_none()) {
@@ -262,7 +295,8 @@ impl Run {
                 return;
             }
             if mode == TransportMode::Poll {
-                match self.run_poll(&opts, &mut ctl).await {
+                let poll_end = if self.web_mode { self.run_web_poll(&mut ctl).await } else { self.run_poll(&opts, &mut ctl).await };
+                match poll_end {
                     PollEnd::Cancelled => return,
                     PollEnd::Ended(reason) => {
                         self.conn(Conn::Ended(reason));
@@ -298,6 +332,27 @@ impl Run {
         }
     }
 
+    fn web_room_info(&self, nick: String, role: Option<String>, expires_at: Option<u64>) -> RoomInfo {
+        let room = self.client.room().to_string();
+        let room_id = self.client.web_base().and_then(|u| u.path().strip_prefix("/chat/").map(clean_line));
+        let link = if !room.contains("/chat/") {
+            normalize_target(&room, self.client.mcp().endpoint()).ok().map(|(u, _)| u.to_string()).or_else(|| Some(clean_line(&room)))
+        } else {
+            None
+        };
+        RoomInfo {
+            room,
+            room_id,
+            nick,
+            tagid: self.client.auth().tagid.clone(),
+            role: role.or_else(|| Some("human".into())),
+            link,
+            stream_url: self.stream_url.clone(),
+            expires_at,
+            moderation_available: true,
+        }
+    }
+
     // ---- SSE -----------------------------------------------------------------------------
 
     fn stream_target(&self) -> Option<Url> {
@@ -308,7 +363,9 @@ impl Run {
         if url.origin() != endpoint.origin() {
             return None;
         }
-        if let Some(nick) = self.client.nick() {
+        if !self.web_mode
+            && let Some(nick) = self.client.nick()
+        {
             url.query_pairs_mut().append_pair("nick", &nick);
         }
         Some(url)
@@ -351,7 +408,9 @@ impl Run {
                 msg = recv_ctl(ctl) => match msg {
                     Some(Control::NickChanged(nick)) => {
                         self.client.set_nick(&nick);
-                        return SseEnd::Retry { reason: "nickname changed".into(), lived: Duration::from_secs(60) };
+                        if !self.web_mode {
+                            return SseEnd::Retry { reason: "nickname changed".into(), lived: Duration::from_secs(60) };
+                        }
                     }
                     Some(Control::Refresh) => {
                         self.fill_messages().await;
@@ -377,11 +436,55 @@ impl Run {
         let data: Value = serde_json::from_str(&event.data).unwrap_or(Value::Null);
         match event.event.as_deref() {
             Some("ready") => {
+                let sse_nick = data.get("nick").and_then(Value::as_str).map(clean_line).filter(|s| !s.is_empty());
+                let expires = data.get("expiresAt").and_then(Value::as_u64);
+                if self.web_mode && !self.web_ready_sent {
+                    self.web_ready_sent = true;
+                    let mut nick = sse_nick.unwrap_or_default();
+                    if !nick.is_empty() {
+                        self.client.set_nick(&nick);
+                    }
+                    let had_tag = if let Some(tag) = self.client.auth().tagid.clone() {
+                        if let Ok(tagged) = self.client.set_tag(&tag).await {
+                            nick = tagged;
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    if let Some(exp) = expires {
+                        self.emit(Event::Expires(exp));
+                    }
+                    let role = data.get("role").and_then(Value::as_str).map(clean_line);
+                    self.emit(Event::Ready(self.web_room_info(nick, role, expires)));
+                    if had_tag && let Ok(list) = self.client.participants().await {
+                        self.presence(list);
+                    } else if let Some(list) = Participant::list_from(data.get("participants")) {
+                        self.presence(list);
+                    }
+                    if let Some(doc) = self.pending_web_doc.take() {
+                        self.doc(doc, true, 0, 0);
+                    }
+                    self.fill_messages().await;
+                    self.reconnects += 1;
+                    if !*announced {
+                        *announced = true;
+                        self.conn(Conn::Live(Transport::Sse));
+                    }
+                    return;
+                }
+                if self.web_mode
+                    && let Some(nick) = sse_nick
+                    && self.client.nick().as_deref() != Some(nick.as_str())
+                {
+                    self.client.set_nick(&nick);
+                    self.emit(Event::NickChanged(nick));
+                }
                 if let Some(list) = Participant::list_from(data.get("participants")) {
                     self.presence(list);
                 }
-                if let Some(expires) = data.get("expiresAt").and_then(Value::as_u64) {
-                    self.emit(Event::Expires(expires));
+                if let Some(exp) = expires {
+                    self.emit(Event::Expires(exp));
                 }
                 // Close the gap between the backlog fetch and the stream becoming live.
                 self.fill_messages().await;
@@ -462,6 +565,90 @@ impl Run {
                         let doc = Doc::from_value(markdown);
                         if doc.updated_at != self.doc_ts || doc.version != self.doc_version {
                             self.doc(doc, false, 0, 0);
+                        }
+                    }
+                }
+                Err(error) => {
+                    if self.cancel.is_cancelled() {
+                        return PollEnd::Cancelled;
+                    }
+                    if error.is_permanent_client_error() {
+                        client_errors += 1;
+                        if client_errors >= 3 {
+                            return PollEnd::Ended(error.to_string());
+                        }
+                    } else {
+                        client_errors = 0;
+                    }
+                    let secs = backoff.next();
+                    self.conn(Conn::Reconnecting { in_secs: secs, reason: error.to_string() });
+                    if !self.pause(secs).await {
+                        return PollEnd::Cancelled;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_web_poll(&mut self, ctl: &mut Ctl) -> PollEnd {
+        let mut backoff = Backoff::default();
+        let mut client_errors = 0u32;
+        let mut announced = false;
+        loop {
+            if self.cancel.is_cancelled() {
+                return PollEnd::Cancelled;
+            }
+            let fetch = self.client.messages(self.cursor);
+            let result = tokio::select! {
+                _ = self.cancel.cancelled() => return PollEnd::Cancelled,
+                msg = recv_ctl(ctl) => {
+                    match msg {
+                        Some(Control::NickChanged(nick)) => self.client.set_nick(&nick),
+                        Some(Control::Refresh) => {
+                            self.fill_messages().await;
+                            self.refresh_doc().await;
+                        }
+                        None => {}
+                    }
+                    continue;
+                }
+                r = fetch => r,
+            };
+            match result {
+                Ok(v) => {
+                    if !self.web_ready_sent {
+                        self.web_ready_sent = true;
+                        let nick = v.get("nick").and_then(Value::as_str).map(clean_line).unwrap_or_default();
+                        if !nick.is_empty() {
+                            self.client.set_nick(&nick);
+                        }
+                        self.emit(Event::Ready(self.web_room_info(nick, Some("human".into()), None)));
+                        if let Some(doc) = self.pending_web_doc.take() {
+                            self.doc(doc, true, 0, 0);
+                        }
+                    }
+                    if !announced || backoff.0 > 0 {
+                        announced = true;
+                        self.conn(Conn::Live(Transport::Poll));
+                    }
+                    backoff.reset();
+                    client_errors = 0;
+                    self.absorb_messages(v.get("messages"), false);
+                    if let Some(list) = Participant::list_from(v.get("participants")) {
+                        self.presence(list);
+                    }
+                    self.refresh_doc().await;
+                    let delay = sleep(Duration::from_secs(2));
+                    tokio::pin!(delay);
+                    loop {
+                        tokio::select! {
+                            _ = self.cancel.cancelled() => return PollEnd::Cancelled,
+                            _ = &mut delay => break,
+                            msg = recv_ctl(ctl) => match msg {
+                                Some(Control::NickChanged(nick)) => self.client.set_nick(&nick),
+                                Some(Control::Refresh) => break,
+                                None => {}
+                            },
                         }
                     }
                 }

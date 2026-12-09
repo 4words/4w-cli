@@ -134,6 +134,11 @@ pub fn llm_prompt_for(room: &str) -> Option<String> {
     load().into_iter().find(|e| e.llm_prompt.is_some() && e.matches_room(room)).and_then(|e| e.llm_prompt)
 }
 
+/// Newest canonical `/chat/<hash>` URL recorded for the room, if any.
+pub fn room_url_for(room: &str) -> Option<String> {
+    load().into_iter().filter(|e| e.matches_room(room)).find_map(|e| e.url.filter(|u| u.contains("/chat/")))
+}
+
 /// Rooms the user created or opened in the last 24 h, newest first, de-duplicated.
 pub fn recent_rooms() -> Vec<HistoryEntry> {
     let mut seen = std::collections::HashSet::new();

@@ -30,6 +30,7 @@ pub enum HubOutcome {
     Quit,
     OpenRoom {
         room: String,
+        web_url: Option<String>,
         admin_key: Option<String>,
         nick: Option<String>,
         llm_key: Option<String>,
@@ -536,6 +537,7 @@ struct Hub {
     busy_back_to_mcp: bool,
     /// 4w was removed: leave the hub as soon as the result is dismissed.
     uninstalled: bool,
+    pending_room_tagid: Option<String>,
 }
 
 fn field(id: &'static str, label: &str, hint: &str, kind: Kind, required: bool, initial_on: bool) -> Field {
@@ -630,6 +632,7 @@ impl Hub {
     }
 
     fn open_form(&mut self, act: Act) {
+        self.pending_room_tagid = None;
         let s = self.s();
         let opt = s.optional;
         let (title, _) = self.act_info(act);
@@ -719,8 +722,9 @@ impl Hub {
             },
             Some(Item::Recent(entry)) => {
                 let room = entry.link().unwrap_or_default().to_string();
+                let web_url = entry.url.clone().filter(|u| u.contains("/chat/"));
                 let admin_key = entry.admin_key.clone().or_else(|| vault::admin_key_for(&room));
-                self.quit = Some(HubOutcome::OpenRoom { room, admin_key, nick: None, llm_key: None, llm_name: None, tagid: None });
+                self.quit = Some(HubOutcome::OpenRoom { room, web_url, admin_key, nick: None, llm_key: None, llm_name: None, tagid: None });
             }
             _ => {}
         }
@@ -783,10 +787,11 @@ impl Hub {
                 if !get("message").trim().is_empty() {
                     a.extend(["--message".into(), get("message").trim().into()]);
                 }
-                if !get("llm_name").trim().is_empty() {
+                let has_agent = !get("llm_name").trim().is_empty();
+                if has_agent {
                     a.extend(["--llm-name".into(), get("llm_name").trim().into()]);
-                } else if get("tagid").trim().is_empty() {
-                    // The owner joins as a person; without this the server also adds a ghost agent.
+                } else {
+                    // The owner joins as the room's human participant; avoid adding a ghost agent.
                     a.push("--no-join".into());
                 }
                 if let Some(tag) = opt_trim("tagid") {
@@ -795,7 +800,11 @@ impl Hub {
                         self.dirty = true;
                         return;
                     }
-                    a.extend(["--tagid".into(), tag]);
+                    if has_agent {
+                        a.extend(["--tagid".into(), tag]);
+                    } else {
+                        self.pending_room_tagid = Some(tag);
+                    }
                 }
                 if !get("word_lang").trim().is_empty() {
                     a.extend(["--word-lang".into(), get("word_lang").trim().into()]);
@@ -809,8 +818,11 @@ impl Hub {
                     self.dirty = true;
                     return;
                 }
+                let room = get("room").trim().to_string();
+                let web_url = vault::room_url_for(&room);
                 self.quit = Some(HubOutcome::OpenRoom {
-                    room: get("room").trim().to_string(),
+                    room,
+                    web_url,
                     admin_key: opt_trim("admin_key"),
                     nick: opt_trim("nick"),
                     llm_key: opt_trim("llm_key"),
@@ -926,6 +938,7 @@ impl Hub {
             Msg::Done { title, outcome, act } => {
                 self.busy_back_to_mcp = false;
                 self.viewer_act = Some(act);
+                let pending_tagid = if act == Act::NewRoom { self.pending_room_tagid.take() } else { None };
                 match outcome {
                     Ok(value) => {
                         if act == Act::Vault && value.get("cleared").and_then(Value::as_bool) == Some(true) {
@@ -938,11 +951,19 @@ impl Hub {
                             self.uninstalled = true;
                         }
                         if act == Act::NewRoom {
+                            let web_url = value.get("url").and_then(Value::as_str).map(str::to_string);
                             let room = value.get("fourwords_url").or_else(|| value.get("url")).and_then(Value::as_str).map(str::to_string);
                             if let Some(room) = room {
                                 let admin_key = value.get("admin_key").and_then(Value::as_str).map(str::to_string);
-                                self.quit =
-                                    Some(HubOutcome::OpenRoom { room, admin_key, nick: None, llm_key: None, llm_name: None, tagid: None });
+                                self.quit = Some(HubOutcome::OpenRoom {
+                                    room,
+                                    web_url,
+                                    admin_key,
+                                    nick: None,
+                                    llm_key: None,
+                                    llm_name: None,
+                                    tagid: pending_tagid,
+                                });
                                 return;
                             }
                         }
@@ -1809,6 +1830,7 @@ pub async fn run_hub(exec: Exec) -> Result<HubOutcome> {
         mcp_cache: None,
         busy_back_to_mcp: false,
         uninstalled: false,
+        pending_room_tagid: None,
     };
     hub.rebuild();
     let (key_tx, mut key_rx) = unbounded_channel();

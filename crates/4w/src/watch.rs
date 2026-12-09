@@ -142,7 +142,8 @@ pub fn parse(rest: &[String]) -> Result<(WatchOptions, bool)> {
         None => std::env::var("FOURWORDS_ADMIN_KEY").ok().filter(|k| !k.trim().is_empty()),
     };
     let mcp = Mcp::new(None)?;
-    let client = RoomClient::new(mcp, room.clone(), auth).with_fixed_nick(p.get("nick").map(str::to_string));
+    let web_url = fw_core::vault::room_url_for(&room);
+    let client = RoomClient::new(mcp, room.clone(), auth).with_fixed_nick(p.get("nick").map(str::to_string)).with_web_url(web_url);
     let sync = SyncOptions { since, mode: transport, poll_timeout_secs, mentions_only: p.flag("mentions-only") };
     Ok((WatchOptions { admin_key, room, client, sync, mouse: !p.flag("no-mouse") }, p.flag("jsonl")))
 }
@@ -228,28 +229,36 @@ pub async fn create_and_open(rest: &[String]) -> Result<Option<crate::commands::
     if force_json(rest) {
         return Ok(None);
     }
+    let parsed = args::parse(
+        rest,
+        &[string("doc"), string("message"), string("llm-name"), string("tagid"), string("word-lang"), flag("no-open"), flag("no-join")],
+    )?;
+    let has_llm_name = parsed.get("llm-name").is_some() || std::env::var("FOURWORDS_LLM_NAME").ok().is_some_and(|v| !v.is_empty());
+    let human_tagid = if !has_llm_name { crate::util::resolve_tagid(parsed.get("tagid"))? } else { None };
     let mut args = vec!["room".to_string(), "create".to_string()];
     args.extend(rest.iter().filter(|a| *a != "--no-open").cloned());
-    if !rest.iter().any(|a| a == "--llm-name" || a.starts_with("--llm-name=") || a == "--tagid" || a.starts_with("--tagid=")) {
-        // The owner joins as a person in the workspace; avoid the server adding a ghost agent for the creator.
+    if !has_llm_name && !args.iter().any(|a| a == "--no-join") {
+        // The owner joins as the room's human participant; avoid the server adding a ghost 4w-<n> agent.
         args.push("--no-join".to_string());
     }
     let output = crate::commands::execute(&args, &crate::commands::Ctx { input: None }).await?;
     let crate::commands::Output::Json(created) = output else { return Ok(None) };
-    if rest.iter().any(|a| a == "--no-open") {
+    if parsed.flag("no-open") {
         return Ok(Some(crate::commands::Output::Json(created)));
     }
+    let web_url = created.get("url").and_then(Value::as_str).map(str::to_string);
     let link = created
         .get("fourwords_url")
         .and_then(Value::as_str)
-        .or_else(|| created.get("url").and_then(Value::as_str))
+        .or(web_url.as_deref())
         .ok_or_else(|| Error::protocol("chat_create returned no room link"))?
         .to_string();
     let admin = created.get("admin_key").and_then(Value::as_str).map(str::to_string);
     let llm_prompt = created.get("llm_prompt").and_then(Value::as_str).map(str::to_string);
     let mcp = Mcp::new(None)?;
     mcp.ensure_ready(false).await?;
-    let client = RoomClient::new(mcp, link.clone(), Auth::default());
+    let auth = Auth { tagid: human_tagid, ..Default::default() };
+    let client = RoomClient::new(mcp, link.clone(), auth).with_web_url(web_url);
     fw_tui::run_room(fw_tui::RoomLaunch {
         client,
         sync: SyncOptions::default(),

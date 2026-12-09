@@ -405,15 +405,16 @@ async fn room_command(rest: &[String], ctx: &Ctx, keys: &Keys) -> Result<Value> 
             }
             let llm_name =
                 p.get("llm-name").map(str::to_string).or_else(|| std::env::var("FOURWORDS_LLM_NAME").ok().filter(|v| !v.is_empty()));
+            let no_join = p.flag("no-join") || llm_name.is_none();
             let tagid = resolve_tagid(p.get("tagid"))?;
             let word_lang = resolve_word_lang(p.get("word-lang"))?;
             let args = compact(vec![
                 ("initial_markdown", markdown.map(Value::String)),
                 ("initial_message", opt_s(p.get("message"))),
                 ("llm_name", llm_name.map(Value::String)),
-                ("tagid", tagid.map(Value::String)),
+                ("tagid", (!no_join).then_some(tagid).flatten().map(Value::String)),
                 ("lang", opt_s(word_lang)),
-                ("join_on_create", p.flag("no-join").then_some(Value::Bool(false))),
+                ("join_on_create", no_join.then_some(Value::Bool(false))),
             ]);
             ready(keys, false).await?.call("chat_create", args).await
         }

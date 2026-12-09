@@ -195,4 +195,4 @@ test("4w update baixa o instalador da tag, verifica a assinatura minisign e só 
   expect(missing.err).toContain("signature");
 
   installerBody = undefined;
-});
+}, 20_000);

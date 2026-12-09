@@ -21,6 +21,14 @@ const KEY = {
 };
 
 type Session = { screen: Screen; type(text: string): void; waitFor(text: string, ms?: number): Promise<void>; gone(text: string, ms?: number): Promise<void>; exited: Promise<number>; proc: any };
+async function reap(proc: any) {
+  try { proc.kill(); } catch {}
+  const done = await Promise.race([proc.exited.then(() => true), Bun.sleep(1500).then(() => false)]);
+  if (!done) {
+    try { proc.kill("SIGKILL"); } catch {}
+    await Promise.race([proc.exited, Bun.sleep(500)]);
+  }
+}
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => { for (const fn of cleanups.splice(0).reverse()) await fn(); });
 
@@ -31,7 +39,7 @@ function open(mock: ReturnType<typeof startRoomMock>, o: { cols?: number; rows?:
     env: { ...process.env as Record<string, string>, FOURWORDS_MCP_URL: mock.mcpUrl, FOURWORDS_NO_HISTORY: "1", FOURWORDS_NO_UPDATE_CHECK: "1", FOURWORDS_LANG: "en", FOURWORDS_CONFIG_FILE: join(tmpdir(), `4w-room-cfg-${process.pid}.json`), FOURWORDS_HISTORY_FILE: join(tmpdir(), `4w-room-hist-${process.pid}.json`), TERM: "xterm-256color", ...o.env },
     terminal: { cols, rows, data(_t: unknown, d: Uint8Array) { screen.feed(Buffer.from(d).toString()); } },
   } as any);
-  cleanups.push(() => { try { proc.kill(); } catch {} });
+  cleanups.push(() => reap(proc));
   const term = (proc as any).terminal;
   const waitFor = async (text: string, ms = 8000) => {
     const deadline = Date.now() + ms;
@@ -298,8 +306,8 @@ function openHub(mock: ReturnType<typeof startRoomMock>, env: Record<string, str
     env: { ...process.env as Record<string, string>, FOURWORDS_MCP_URL: mock.mcpUrl, FOURWORDS_HISTORY_FILE: join(dir, "history.json"), FOURWORDS_CONFIG_FILE: join(dir, "config.json"), FOURWORDS_NO_UPDATE_CHECK: "1", FOURWORDS_LANG: "en", TERM: "xterm-256color", ...env },
     terminal: { cols, rows, data(_t: unknown, d: Uint8Array) { screen.feed(Buffer.from(d).toString()); } },
   } as any);
-  cleanups.push(() => { try { proc.kill(); } catch {} });
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  cleanups.push(() => reap(proc));
   const term = (proc as any).terminal;
   const waitFor = async (text: string, ms = 8000) => {
     const deadline = Date.now() + ms;
@@ -386,7 +394,7 @@ rtest("room create: the owner joins as a person only (no ghost agent from the se
     env: { ...process.env as Record<string, string>, FOURWORDS_MCP_URL: mock.mcpUrl, FOURWORDS_HISTORY_FILE: join(dir, "h.json"), FOURWORDS_CONFIG_FILE: join(dir, "c.json"), FOURWORDS_NO_UPDATE_CHECK: "1", FOURWORDS_LANG: "en", TERM: "xterm-256color" },
     terminal: { cols: 130, rows: 34, data(_t: unknown, d: Uint8Array) { screen.feed(Buffer.from(d).toString()); } },
   } as any);
-  cleanups.push(() => { try { proc.kill(); } catch {} });
+  cleanups.push(() => reap(proc));
   await until(() => screen.contains("People"), 8000);
   const create = mock.calls.find((c) => c.name === "chat_create");
   expect(create?.args.join_on_create).toBe(false);
@@ -856,7 +864,7 @@ rtest("room create: opens directly with native room web identity (no 4w-<number>
     },
     terminal: { cols: 130, rows: 34, data(_t: unknown, d: Uint8Array) { screen.feed(Buffer.from(d).toString()); } },
   } as any);
-  cleanups.push(() => { try { proc.kill(); } catch {} });
+  cleanups.push(() => reap(proc));
   const term = (proc as any).terminal;
   const waitFor = async (text: string, ms = 8000) => {
     const deadline = Date.now() + ms;
@@ -880,3 +888,54 @@ rtest("room create: opens directly with native room web identity (no 4w-<number>
   expect(mcpCalls.map((c) => c.name)).toEqual(["chat_create"]);
   expect(mcpCalls[0].args.join_on_create).toBe(false);
 });
+
+rtest("hub -> room -> SIGTERM: exits cleanly without re-entering hub or leaving an orphan process", async () => {
+  const mock = withMock();
+  const s = openHub(mock);
+  await s.waitFor("Open a room");
+  s.type(KEY.down);
+  s.type(KEY.enter);
+  await s.waitFor("Room link or code *");
+  s.type("lua-gato-sol-rio-123456789");
+  s.type(KEY.ctrl("s"));
+  await s.waitFor("● live");
+  s.proc.kill("SIGTERM");
+  const code = await Promise.race([s.exited, Bun.sleep(3000).then(() => -1)]);
+  expect(code).toBe(0);
+}, 15000);
+
+rtest("hub -> room -> back to hub -> SIGHUP: hub exits cleanly after room installed signal handlers", async () => {
+  const mock = withMock();
+  const s = openHub(mock);
+  await s.waitFor("Open a room");
+  s.type(KEY.down);
+  s.type(KEY.enter);
+  await s.waitFor("Room link or code *");
+  s.type("lua-gato-sol-rio-123456789");
+  s.type(KEY.ctrl("s"));
+  await s.waitFor("● live");
+  s.type(KEY.esc);
+  await s.waitFor("Esc Leave room");
+  s.type(KEY.esc);
+  await s.waitFor("Leave the room?");
+  s.type(KEY.enter);
+  await s.waitFor("F O U R W O R D S");
+  s.proc.kill("SIGHUP");
+  const code = await Promise.race([s.exited, Bun.sleep(3000).then(() => -1)]);
+  expect(code).toBe(0);
+}, 15000);
+
+rtest("tty hangup: closing the PTY master exits cleanly without signals or 100% CPU spin", async () => {
+  const mock = withMock();
+  const hub = openHub(mock);
+  await hub.waitFor("F O U R W O R D S");
+  (hub.proc as any).terminal.close();
+  const hubCode = await Promise.race([hub.exited, Bun.sleep(3000).then(() => -1)]);
+  expect(hubCode).toBe(0);
+
+  const room = open(mock);
+  await room.waitFor("● live");
+  (room.proc as any).terminal.close();
+  const roomCode = await Promise.race([room.exited, Bun.sleep(3000).then(() => -1)]);
+  expect(roomCode).toBe(0);
+}, 15000);

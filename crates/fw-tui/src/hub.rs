@@ -18,7 +18,6 @@ use serde_json::Value;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
@@ -1834,37 +1833,44 @@ pub async fn run_hub(exec: Exec) -> Result<HubOutcome> {
     };
     hub.rebuild();
     let (key_tx, mut key_rx) = unbounded_channel();
-    let stop = Arc::new(AtomicBool::new(false));
-    let input_handle = term::spawn_input(key_tx, stop.clone());
+    let input = term::spawn_input(key_tx);
     let mut tick = tokio::time::interval(Duration::from_millis(500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let signal = term::wait_for_signal();
+    tokio::pin!(signal);
     loop {
         if hub.dirty {
             for raw in hub.raw_out.drain(..) {
                 term.write_raw(&raw);
             }
-            term.terminal.draw(|frame| draw(frame, &mut hub))?;
+            if term.terminal.draw(|frame| draw(frame, &mut hub)).is_err() {
+                break;
+            }
             hub.dirty = false;
         }
         tokio::select! {
-            Some(ev) = key_rx.recv() => match ev {
-                CtEvent::Key(k) if k.kind != KeyEventKind::Release => hub.key(k),
-                CtEvent::Paste(text) => {
-                    if let Screen::Form(form) = &mut hub.screen {
-                        let last = form.fields.len();
-                        if form.focus < last {
-                            let f = &mut form.fields[form.focus];
-                            let clean = fw_core::sanitize::doc_safe(&text);
-                            match f.kind {
-                                Kind::Multi => { f.area.insert_str(clean); }
-                                Kind::Line => f.line.insert_str(clean.trim()),
-                                Kind::Toggle => {}
+            ev = key_rx.recv() => match ev {
+                Some(ev) => match ev {
+                    CtEvent::Key(k) if k.kind != KeyEventKind::Release => hub.key(k),
+                    CtEvent::Paste(text) => {
+                        if let Screen::Form(form) = &mut hub.screen {
+                            let last = form.fields.len();
+                            if form.focus < last {
+                                let f = &mut form.fields[form.focus];
+                                let clean = fw_core::sanitize::doc_safe(&text);
+                                match f.kind {
+                                    Kind::Multi => { f.area.insert_str(clean); }
+                                    Kind::Line => f.line.insert_str(clean.trim()),
+                                    Kind::Toggle => {}
+                                }
                             }
                         }
+                        hub.dirty = true;
                     }
-                    hub.dirty = true;
-                }
-                CtEvent::Resize(..) => hub.dirty = true,
-                _ => {}
+                    CtEvent::Resize(..) => hub.dirty = true,
+                    _ => {}
+                },
+                None => break,
             },
             Some(msg) = rx.recv() => hub.on_msg(msg),
             _ = tick.tick() => {
@@ -1873,10 +1879,13 @@ pub async fn run_hub(exec: Exec) -> Result<HubOutcome> {
                     hub.dirty = true;
                 }
             }
+            _ = &mut signal => break,
         }
         if let Some(outcome) = hub.quit.take() {
-            term::stop_input(&stop, input_handle).await;
+            input.stop().await;
             return Ok(outcome);
         }
     }
+    input.stop().await;
+    Ok(HubOutcome::Quit)
 }

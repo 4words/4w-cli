@@ -7,9 +7,9 @@ param(
 & {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
-    $version = '1.1.1'
-    $shaWindowsX64 = '3696832185d9d54a3508108e7a2481acd177d0890279d075e4285c63a7369a4f'
-    $release = 'https://github.com/4words/4w-cli/releases/download/v1.1.1'
+    $version = '1.1.2'
+    $shaWindowsX64 = 'de24b117aaf60192c86b9c5c30651fc2ed92f584783e0a4c3ce849808cd6cf45'
+    $release = 'https://github.com/4words/4w-cli/releases/download/v1.1.2'
     if ($env:OS -ne 'Windows_NT') { throw 'Use this installer on Windows.' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is not available.' }
     $base = Join-Path $env:LOCALAPPDATA '4Words\CLI'
@@ -160,7 +160,7 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr window, uint
         if (-not @($env:Path -split ';' | Where-Object { PathMatches $_ }).Count) { $env:Path = "$bin;$env:Path" }
         Write-Host "4w $version installed at $exe."
         Write-Host 'First use: 4w (opens the panel) | 4w --help | switch language: 4w lang ptbr.'
-        Write-Host 'Uninstall: & ([scriptblock]::Create((irm https://raw.githubusercontent.com/4words/4w-cli/v1.1.1/install.ps1))) -Uninstall'
+        Write-Host 'Uninstall: & ([scriptblock]::Create((irm https://raw.githubusercontent.com/4words/4w-cli/v1.1.2/install.ps1))) -Uninstall'
     } catch {
         throw "4Words: $($_.Exception.Message)"
     } finally {

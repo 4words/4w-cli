@@ -390,9 +390,13 @@ rtest("room create: the owner joins as a person only (no ghost agent from the se
   await until(() => screen.contains("People"), 8000);
   const create = mock.calls.find((c) => c.name === "chat_create");
   expect(create?.args.join_on_create).toBe(false);
-  // scripts keep the old behavior: the creator is joined unless --no-join is given
+  // Creating a room without --llm-name does not register a 4w-<n> agent on the server.
   const json = await run4w(["room", "create", "--json"], { FOURWORDS_MCP_URL: mock.mcpUrl, FOURWORDS_HISTORY_FILE: join(dir, "h2.json"), FOURWORDS_CONFIG_FILE: join(dir, "c2.json"), FOURWORDS_NO_UPDATE_CHECK: "1" });
   expect(json.code).toBe(0);
+  expect(mock.calls.filter((c) => c.name === "chat_create").at(-1)?.args.join_on_create).toBe(false);
+  // Passing --llm-name explicitly opts into joining as an LLM collaborator.
+  const agent = await run4w(["room", "create", "--json", "--llm-name", "codex"], { FOURWORDS_MCP_URL: mock.mcpUrl, FOURWORDS_HISTORY_FILE: join(dir, "h3.json"), FOURWORDS_CONFIG_FILE: join(dir, "c3.json"), FOURWORDS_NO_UPDATE_CHECK: "1" });
+  expect(agent.code).toBe(0);
   expect(mock.calls.filter((c) => c.name === "chat_create").at(-1)?.args.join_on_create).toBeUndefined();
 });
 
@@ -743,4 +747,136 @@ rtest("workspace: /register calls chat_register_llm and /mentions filters chat",
   s.type("/mentions");
   s.type(KEY.enter);
   await s.waitFor("Chat [mentions]");
+});
+
+rtest("room create: opens directly with native room web identity (no 4w-<number> participant)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "4w-webcreate-"));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  const mcpCalls: { name: string; args: Record<string, unknown> }[] = [];
+  const enc = new TextEncoder();
+  let currentNick = "rio-nuvem-310";
+  let seq = 0;
+  const messages: Record<string, unknown>[] = [];
+  const streams = new Set<ReadableStreamDefaultController<Uint8Array>>();
+  const participants = () => [
+    { nick: currentNick, role: "human", via: ["sse"] },
+    { nick: "butler", role: "llm", native: true, via: ["system"] },
+  ];
+  const push = (event: string, data: unknown) => {
+    for (const c of streams) c.enqueue(enc.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+  };
+  let server!: ReturnType<typeof Bun.serve>;
+  server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      const origin = `http://127.0.0.1:${server.port}`;
+      if (req.method === "HEAD" && url.pathname === "/rio-sol-mar-paz-123456789") {
+        return new Response(null, { status: 302, headers: { Location: "/chat/h" } });
+      }
+      if (req.method === "GET" && url.pathname === "/chat/h/events") {
+        let ctl!: ReadableStreamDefaultController<Uint8Array>;
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            ctl = c;
+            streams.add(c);
+            c.enqueue(enc.encode(`event: ready\ndata: ${JSON.stringify({ nick: currentNick, role: "human", lastSeq: seq, participants: participants(), expiresAt: Date.now() + 86_400_000 })}\n\n`));
+          },
+          cancel() { streams.delete(ctl); },
+        });
+        return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+      }
+      if (req.method === "GET" && url.pathname === "/chat/h/doc") {
+        return Response.json({ content: "# Doc", history: [], editor: "none", updatedAt: 0, version: 0 });
+      }
+      if (req.method === "GET" && url.pathname === "/chat/h/messages") {
+        return Response.json({ ok: true, nick: currentNick, messages, lastSeq: seq, participants: participants() });
+      }
+      if (req.method === "GET" && url.pathname === "/chat/h/participants") {
+        return Response.json({ ok: true, participants: participants(), count: 2 });
+      }
+      if (req.method === "POST" && url.pathname === "/chat/h/send") {
+        const body = (await req.json()) as { text?: string };
+        const msg = { seq: ++seq, nick: currentNick, ts: Date.now(), role: "human", text: body.text ?? "" };
+        messages.push(msg);
+        push("msg", msg);
+        return Response.json({ ok: true, seq, lastSeq: seq, nick: currentNick, role: "human" });
+      }
+      if (req.method === "POST" && url.pathname === "/chat/h/nick") {
+        const body = (await req.json()) as { action?: string };
+        if (body.action === "roll") currentNick = "ceu-noz-972";
+        push("presence", { participants: participants() });
+        return Response.json({ ok: true, nick: currentNick, tag: "" });
+      }
+      if (req.method === "POST" && url.pathname === "/mcp") {
+        const rpcBody = (await req.json()) as { id?: unknown; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+        const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id: rpcBody.id ?? 1, result });
+        if (rpcBody.method === "initialize") return Response.json({ jsonrpc: "2.0", id: rpcBody.id ?? 1, result: { protocolVersion: "2025-03-26" } }, { headers: { "Mcp-Session-Id": "s" } });
+        if (rpcBody.method === "notifications/initialized") return new Response(null, { status: 202 });
+        const name = rpcBody.params?.name ?? "";
+        const args = rpcBody.params?.arguments ?? {};
+        mcpCalls.push({ name, args });
+        if (name === "chat_create") {
+          return reply({
+            structuredContent: {
+              ok: true,
+              url: `${origin}/chat/h`,
+              fourwords_url: `${origin}/rio-sol-mar-paz-123456789`,
+              combo: "rio-sol-mar-paz-123456789",
+              stream_url: `${origin}/chat/h/events`,
+              admin_key: "fwadm_x",
+              llm_key: "fwllm_y",
+              joined: false,
+            },
+          });
+        }
+        return reply({ structuredContent: { ok: true } });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  cleanups.push(() => {
+    for (const c of streams) { try { c.close(); } catch {} }
+    streams.clear();
+    server.stop(true);
+  });
+
+  const screen = new Screen(34, 130);
+  const proc = Bun.spawn([rustBin!, "room", "create"], {
+    env: {
+      ...process.env as Record<string, string>,
+      FOURWORDS_MCP_URL: `http://127.0.0.1:${server.port}/mcp`,
+      FOURWORDS_HISTORY_FILE: join(dir, "h.json"),
+      FOURWORDS_CONFIG_FILE: join(dir, "c.json"),
+      FOURWORDS_NO_UPDATE_CHECK: "1",
+      FOURWORDS_LANG: "en",
+      TERM: "xterm-256color",
+    },
+    terminal: { cols: 130, rows: 34, data(_t: unknown, d: Uint8Array) { screen.feed(Buffer.from(d).toString()); } },
+  } as any);
+  cleanups.push(() => { try { proc.kill(); } catch {} });
+  const term = (proc as any).terminal;
+  const waitFor = async (text: string, ms = 8000) => {
+    const deadline = Date.now() + ms;
+    while (!screen.contains(text)) {
+      if (Date.now() > deadline) throw new Error(`Missing ${JSON.stringify(text)}.\n--- screen ---\n${screen.text()}`);
+      await Bun.sleep(25);
+    }
+  };
+
+  await waitFor("People (2)");
+  await waitFor("rio-nuvem-310 (you)");
+  expect(screen.text()).not.toContain("4w-");
+
+  term.write("oi web\r");
+  await waitFor("oi web");
+
+  term.write("/nick\r");
+  await waitFor("ceu-noz-972 (you)");
+  expect(screen.text()).not.toContain("4w-");
+
+  expect(mcpCalls.map((c) => c.name)).toEqual(["chat_create"]);
+  expect(mcpCalls[0].args.join_on_create).toBe(false);
 });

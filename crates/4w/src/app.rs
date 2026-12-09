@@ -156,10 +156,11 @@ async fn launch_hub() -> Result<()> {
     loop {
         match run_hub(exec.clone()).await? {
             HubOutcome::Quit => return Ok(()),
-            HubOutcome::OpenRoom { room, admin_key, nick, llm_key, llm_name, tagid } => {
+            HubOutcome::OpenRoom { room, web_url, admin_key, nick, llm_key, llm_name, tagid } => {
                 let mcp = fw_core::mcp::Mcp::new_with_keys(None, None)?;
                 mcp.ensure_ready(false).await?;
-                let client = RoomClient::new(mcp, room.clone(), Auth { llm_key, llm_name, tagid }).with_fixed_nick(nick);
+                let client =
+                    RoomClient::new(mcp, room.clone(), Auth { llm_key, llm_name, tagid }).with_fixed_nick(nick).with_web_url(web_url);
                 let llm_prompt = fw_core::vault::llm_prompt_for(&room);
                 fw_tui::run_room(fw_tui::RoomLaunch {
                     client,

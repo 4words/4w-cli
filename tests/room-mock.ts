@@ -54,6 +54,7 @@ export function startRoomMock(opts: { ownerBans?: boolean } = {}) {
         });
         return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
       }
+      if (req.method !== "POST") return new Response("not found", { status: 404 });
       const call = await req.json();
       const { id, method, params } = call;
       const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id, result });
